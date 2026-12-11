@@ -12,6 +12,41 @@ const { applyPhysics, getTile } = require('./server/physics');
 
 app.use(express.static(path.join(__dirname, 'public')));
 
+// Lista adminow (komendy /tp, /ufo, /spawnufo) z zmiennej srodowiskowej,
+// np. ADMIN_NICKS="Patryk360,InnyNick" node server.js
+const ADMIN_NICKS = new Set((process.env.ADMIN_NICKS || '').split(',').map(n => n.trim()).filter(Boolean));
+function isAdmin(socket) {
+    const p = players[socket.id];
+    return !!p && ADMIN_NICKS.has(p.nick);
+}
+function isNickTaken(nick, exceptSocketId) {
+    for (const id in players) {
+        if (id !== exceptSocketId && players[id].nick === nick) return true;
+    }
+    return false;
+}
+// Walidacja pakietow od klienta (K1): zly pakiet = odrzucenie, nie crash.
+function isFiniteNum(v) { return typeof v === 'number' && Number.isFinite(v); }
+function isInt(v) { return typeof v === 'number' && Number.isInteger(v); }
+function isObj(v) { return v !== null && typeof v === 'object' && !Array.isArray(v); }
+// Owiń handler socketu w try/catch — ostatnia linia obrony przed crashem serwera.
+function onSafe(socket, event, fn) {
+    socket.on(event, (data) => {
+        try { fn(data); } catch (err) { console.error('[socket]', event, 'blad:', err && err.message); }
+    });
+}
+// Wspolna logika smierci obcego z eventu UFO (K5): uzywana przez strzal
+// gracza i przez wiezyczke. Bez tego wiezyczka blokowala odblokowanie drzwi.
+function killEventAlien(m) {
+    if (m && m.isEventAlien) {
+        eventAliensAlive--;
+        if (eventAliensAlive <= 0 && !ufoDoorUnlocked) {
+            ufoDoorUnlocked = true;
+            io.emit('chatMessage', { id: 'SYSTEM', nick: 'STORY', text: 'Zabezpieczenia padły. Kliknij na drzwi (PPM), aby wejść.' });
+        }
+    }
+}
+
 let players = {};
 let mobs = {};
 let mobIdCounter = 0;
@@ -338,7 +373,7 @@ setInterval(() => {
                 closestMob.hp -= 15;
                 io.emit('playerShoot', { x1: t.x + 16, y1: t.y + 16, x2: closestMob.x + closestMob.width/2, y2: closestMob.y + closestMob.height/2, dimension: t.dim, color: '#FFFF00' });
                 io.emit('damageText', { x: closestMob.x + closestMob.width/2, y: closestMob.y - 10, dmg: 15, dimension: t.dim });
-                if (closestMob.hp <= 0) delete mobs[closestMob.id];
+                if (closestMob.hp <= 0) { killEventAlien(closestMob); delete mobs[closestMob.id]; }
             }
         });
     }
@@ -521,10 +556,6 @@ setInterval(() => {
             }
         }
 
-        if (!m.grounded) {
-            if (m.dimension === 'mars') m.velY += 0.3;
-        }
-
         applyPhysics(m, dimensions);
     }
 
@@ -589,8 +620,15 @@ setInterval(() => {
             let centerGridX = Math.floor((p.x + p.width/2)/TILE_SIZE);
             let centerGridY = Math.floor((p.y + p.height/2)/TILE_SIZE);
             let centerTile = getTile(centerGridX, centerGridY, dimensions[p.dimension].chunks, dimensions[p.dimension].worldChanges);
-            
-            if (centerTile === 19 && gameTime % 15 === 0) {
+
+            // D4: lawa jest solidna, wiec gracz stoi NA niej — srodek ciala jest
+            // nad lawa i stary test (centerTile === 19) prawie nigdy nie dzialal.
+            // Sprawdzamy kafelki pod stopami (i tuż pod nimi).
+            let feetGridY = Math.floor((p.y + p.height - 1) / TILE_SIZE);
+            let inLava = centerTile === 19
+                || getTile(centerGridX, feetGridY, dimensions[p.dimension].chunks, dimensions[p.dimension].worldChanges) === 19
+                || getTile(centerGridX, feetGridY + 1, dimensions[p.dimension].chunks, dimensions[p.dimension].worldChanges) === 19;
+            if (inLava && gameTime % 15 === 0) {
                 takeDamage(id, 20);
             }
 
@@ -635,10 +673,6 @@ setInterval(() => {
         }
         p.prevJump = p.inputs.jump;
 
-        if (!p.grounded) {
-            if (p.dimension === 'mars') p.velY += 0.3;
-        }
-
         applyPhysics(p, dimensions, takeDamage);
 
         const pChunkX = Math.floor(p.x / (CHUNK_SIZE * TILE_SIZE));
@@ -664,6 +698,10 @@ function handleCommand(socket, msg) {
         case 'nick':
             const newNick = args.join(' ').substring(0, 15);
             if (newNick && players[socket.id]) {
+                if (isNickTaken(newNick, socket.id)) {
+                    socket.emit('chatMessage', { id: 'SYSTEM', nick: 'INFO', text: `Nick ${newNick} jest już zajęty.` });
+                    break;
+                }
                 const oldNick = players[socket.id].nick;
                 if (oldNick !== "Gracz") savePlayer(oldNick, players[socket.id].x, players[socket.id].y, players[socket.id].dimension, players[socket.id].inventory);
                 players[socket.id].nick = newNick;
@@ -672,22 +710,35 @@ function handleCommand(socket, msg) {
             }
             break;
         case 'tp':
-            if (args.length >= 2 && players[socket.id]) {
-                players[socket.id].x = parseInt(args[0]) * TILE_SIZE;
-                players[socket.id].y = parseInt(args[1]) * TILE_SIZE;
-                socket.emit('chatMessage', { id: 'SYSTEM', nick: 'INFO', text: 'Przeteleportowano.' });
-            }
-            break;
         case 'spawnufo':
-            if (!isUfoEventTriggered) {
-                triggerUfoEvent();
-            } else {
-                io.emit('chatMessage', { id: 'SYSTEM', nick: 'INFO', text: 'Statek UFO już został aktywowany.' });
-            }
-            break;
         case 'ufo':
-            ufoDoorUnlocked = true;
-            io.emit('chatMessage', { id: 'SYSTEM', nick: 'INFO', text: 'Zamek statku UFO został zresetowany mechanicznie.' });
+            // K3: te komendy tylko dla adminow (ADMIN_NICKS).
+            if (!isAdmin(socket)) {
+                socket.emit('chatMessage', { id: 'SYSTEM', nick: 'INFO', text: 'Brak uprawnień do tej komendy.' });
+                break;
+            }
+            if (cmd === 'tp') {
+                if (args.length >= 2 && players[socket.id]) {
+                    const gx = Number(args[0]);
+                    const gy = Number(args[1]);
+                    if (!Number.isInteger(gx) || !Number.isInteger(gy) || gx < -2000 || gx > 2000 || gy < 0 || gy >= MAP_HEIGHT) {
+                        socket.emit('chatMessage', { id: 'SYSTEM', nick: 'INFO', text: 'Nieprawidłowe współrzędne teleportu.' });
+                        break;
+                    }
+                    players[socket.id].x = gx * TILE_SIZE;
+                    players[socket.id].y = gy * TILE_SIZE;
+                    socket.emit('chatMessage', { id: 'SYSTEM', nick: 'INFO', text: 'Przeteleportowano.' });
+                }
+            } else if (cmd === 'spawnufo') {
+                if (!isUfoEventTriggered) {
+                    triggerUfoEvent();
+                } else {
+                    io.emit('chatMessage', { id: 'SYSTEM', nick: 'INFO', text: 'Statek UFO już został aktywowany.' });
+                }
+            } else if (cmd === 'ufo') {
+                ufoDoorUnlocked = true;
+                io.emit('chatMessage', { id: 'SYSTEM', nick: 'INFO', text: 'Zamek statku UFO został zresetowany mechanicznie.' });
+            }
             break;
     }
 }
@@ -713,11 +764,19 @@ io.on('connection', (socket) => {
         recipes: RECIPES
     });
 
-    socket.on('setNick', (data) => {
+    onSafe(socket, 'setNick', (data) => {
         if (players[socket.id]) {
-            const cleanNick = data.nick.substring(0, 15);
+            if (!isObj(data) || typeof data.nick !== 'string') return;
+            const cleanNick = data.nick.trim().substring(0, 15);
+            if (!cleanNick || cleanNick === 'Gracz') return;
+            // K2: nie pozwol dolaczyc pod nickiem juz zajetym przez kogos innego.
+            if (isNickTaken(cleanNick, socket.id)) {
+                socket.emit('chatMessage', { id: 'SYSTEM', nick: 'INFO', text: `Nick ${cleanNick} jest już zajęty przez innego gracza.` });
+                return;
+            }
             players[socket.id].nick = cleanNick;
-            players[socket.id].characterClass = data.characterClass || 'soldier';
+            const validClasses = ['soldier', 'scientist', 'engineer', 'scout'];
+            players[socket.id].characterClass = validClasses.includes(data.characterClass) ? data.characterClass : 'soldier';
 
             let storyText = 'Jesteś weteranem wojennym. Twoim głównym celem jest czysta eksterminacja.';
             if (data.characterClass === 'scientist') storyText = 'Jesteś naukowcem. Zbadaj dziwne minerały na tej planecie.';
@@ -729,7 +788,12 @@ io.on('connection', (socket) => {
                     players[socket.id].x = row.x;
                     players[socket.id].y = row.y;
                     players[socket.id].dimension = row.dimension || 'earth';
-                    players[socket.id].inventory = JSON.parse(row.inventory || '{"999":1}');
+                    try {
+                        players[socket.id].inventory = JSON.parse(row.inventory || '{"999":1}');
+                    } catch (e) {
+                        console.error('[setNick] uszkodzony ekwipunek gracza', cleanNick, '- reset do startowego');
+                        players[socket.id].inventory = { 999: 1 };
+                    }
                     
                     socket.emit('dimensionChange', { dimension: players[socket.id].dimension });
                     socket.emit('initDimension', { 
@@ -753,8 +817,13 @@ io.on('connection', (socket) => {
         }
     });
 
-    socket.on('interact', (data) => {
+    onSafe(socket, 'interact', (data) => {
         if (players[socket.id] && !players[socket.id].isDead) {
+            if (!isObj(data) || !isInt(data.x) || !isInt(data.y)) return;
+            // D2: interakcja tylko z kafelkiem w zasiegu (max 5 kratek, jak BUILD_RANGE).
+            const pgx = Math.floor((players[socket.id].x + players[socket.id].width / 2) / TILE_SIZE);
+            const pgy = Math.floor((players[socket.id].y + players[socket.id].height / 2) / TILE_SIZE);
+            if (Math.abs(data.x - pgx) > 5 || Math.abs(data.y - pgy) > 5) return;
             const dim = players[socket.id].dimension;
             const tile = getTile(data.x, data.y, dimensions[dim].chunks, dimensions[dim].worldChanges);
             
@@ -801,8 +870,8 @@ io.on('connection', (socket) => {
         }
     });
 
-    socket.on('chatMessage', (msg) => {
-        if (!msg) return;
+    onSafe(socket, 'chatMessage', (msg) => {
+        if (typeof msg !== 'string' || !msg) return;
         const cleanMsg = msg.trim().substring(0, 100);
         if (cleanMsg.startsWith('/')) handleCommand(socket, cleanMsg);
         else {
@@ -811,13 +880,18 @@ io.on('connection', (socket) => {
         }
     });
 
-    socket.on('input', (inputs) => {
+    onSafe(socket, 'input', (inputs) => {
         if (players[socket.id] && !players[socket.id].isDead) {
-            players[socket.id].inputs = inputs;
+            if (!isObj(inputs)) return;
+            players[socket.id].inputs = {
+                left: !!inputs.left,
+                right: !!inputs.right,
+                jump: !!inputs.jump
+            };
         }
     });
 
-    socket.on('respawn', () => {
+    onSafe(socket, 'respawn', () => {
         let p = players[socket.id];
         if (p && p.isDead) {
             p.hp = p.maxHp; p.air = p.maxAir;
@@ -836,9 +910,20 @@ io.on('connection', (socket) => {
         }
     });
 
-    socket.on('shoot', (target) => {
+    onSafe(socket, 'shoot', (target) => {
         const shooter = players[socket.id];
         if (!shooter || shooter.isDead || shooter.isFlying) return;
+        if (!isObj(target) || !isFiniteNum(target.x) || !isFiniteNum(target.y)) return;
+        // K4: strzal tylko z laserem (999) w ekwipunku, w zasiegu 600 px,
+        // z linia wzroku i co najwyzej raz na 250 ms.
+        if (!shooter.inventory || (shooter.inventory[999] || 0) <= 0) return;
+        const sx = shooter.x + shooter.width / 2;
+        const sy = shooter.y + shooter.height / 2;
+        if (Math.hypot(target.x - sx, target.y - sy) > 600) return;
+        if (!hasLineOfSightPoints(sx, sy, target.x, target.y, dimensions[shooter.dimension].chunks, dimensions[shooter.dimension].worldChanges)) return;
+        const now = Date.now();
+        if (shooter.lastShotAt && now - shooter.lastShotAt < 250) return;
+        shooter.lastShotAt = now;
 
         socket.broadcast.emit('playerShoot', { x1: shooter.x + shooter.width/2, y1: shooter.y + shooter.height/2, x2: target.x, y2: target.y, dimension: shooter.dimension, color: '#FF0000' });
 
@@ -849,13 +934,7 @@ io.on('connection', (socket) => {
                 m.hp -= 25;
                 io.emit('damageText', { x: m.x + m.width/2, y: m.y - 10, dmg: 25, dimension: m.dimension });
                 if (m.hp <= 0) {
-                    if (m.isEventAlien) {
-                        eventAliensAlive--;
-                        if (eventAliensAlive <= 0 && !ufoDoorUnlocked) {
-                            ufoDoorUnlocked = true;
-                            io.emit('chatMessage', { id: 'SYSTEM', nick: 'STORY', text: 'Zabezpieczenia padły. Kliknij na drzwi (PPM), aby wejść.' });
-                        }
-                    }
+                    killEventAlien(m);
                     delete mobs[id];
                 }
                 break;
@@ -873,11 +952,18 @@ io.on('connection', (socket) => {
         }
     });
 
-    socket.on('blockUpdate', (data) => {
+    onSafe(socket, 'blockUpdate', (data) => {
         const p = players[socket.id];
-        if (p && (p.isDead || p.isFlying)) return;
+        if (!p || p.isDead || p.isFlying) return;
+        if (!isObj(data) || !isInt(data.x) || !isInt(data.y) || !isInt(data.type)) return;
+        // D1: tylko prawdziwe bloki 0 (kopanie) lub 1-19; 999 i inne odrzucone.
+        if (data.type < 0 || data.type > 19) return;
 
         const { x, y, type } = data;
+        // D1: kopanie/budowanie tylko w zasiegu 5 kratek od gracza.
+        const pgx = Math.floor((p.x + p.width / 2) / TILE_SIZE);
+        const pgy = Math.floor((p.y + p.height / 2) / TILE_SIZE);
+        if (Math.abs(x - pgx) > 5 || Math.abs(y - pgy) > 5) return;
         const dim = p.dimension;
         const currentTile = getTile(x, y, dimensions[dim].chunks, dimensions[dim].worldChanges);
         if (currentTile === 99) return;
@@ -913,9 +999,10 @@ io.on('connection', (socket) => {
         io.emit('blockUpdate', { x, y, type, dimension: dim });
     });
 
-    socket.on('craft', (recipeId) => {
+    onSafe(socket, 'craft', (recipeId) => {
         const p = players[socket.id];
         if (!p || p.isDead || p.isFlying) return;
+        if (!isFiniteNum(recipeId)) return;
         if (recipeId === 17 && p.characterClass !== 'engineer') {
             socket.emit('chatMessage', { id: 'SYSTEM', nick: 'INFO', text: 'Tylko inżynier potrafi to skonstruować.' });
             return;
@@ -941,7 +1028,7 @@ io.on('connection', (socket) => {
         }
     });
 
-    socket.on('disconnect', () => {
+    onSafe(socket, 'disconnect', () => {
         if(players[socket.id]) {
             const p = players[socket.id];
             if (p.nick && p.nick !== "Gracz" && !p.isDead) {

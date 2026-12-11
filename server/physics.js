@@ -21,7 +21,10 @@ function applyPhysics(entity, dimensions, takeDamageCallback) {
     const chunks = dimensions[dim].chunks;
     const worldChanges = dimensions[dim].worldChanges;
 
-    const currentGravity = (dim === 'moon') ? GRAVITY * 0.3 : GRAVITY;
+    // D5: Mars ma NIZSZA grawitacje niz Ziemia (0.5 * GRAVITY), Ksiezyc 0.3x.
+    // Wczesniej Mars dostawal pelne GRAVITY w applyPhysics + dodatkowe
+    // velY += 0.3 w server.js, czyli 0.8/tick — wiecej niz na Ziemi.
+    const currentGravity = (dim === 'moon') ? GRAVITY * 0.3 : (dim === 'mars') ? GRAVITY * 0.5 : GRAVITY;
 
     const gridX = Math.floor((entity.x + entity.width/2) / TILE_SIZE);
     const centerY = Math.floor((entity.y + entity.height/2) / TILE_SIZE);
