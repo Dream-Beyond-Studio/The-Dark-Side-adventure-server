@@ -29,10 +29,29 @@ function isNickTaken(nick, exceptSocketId) {
 function isFiniteNum(v) { return typeof v === 'number' && Number.isFinite(v); }
 function isInt(v) { return typeof v === 'number' && Number.isInteger(v); }
 function isObj(v) { return v !== null && typeof v === 'object' && !Array.isArray(v); }
+// Logi serwera: log() z database.js dopisuje do pliku
+// server/logs/server_log_YYYY-MM-DD.txt, slog() dodatkowo wypisuje na konsole.
+// Kategorie: SYSTEM, JOIN, EVENT, GAME, WARN, ERROR, CMD.
+// Odrzucone pakiety sa logowane max raz na 10 s na gracza i zdarzenie (reject),
+// zeby spamer nie zalal pliku logow.
+function slog(category, message) {
+    log(category, message);
+    console.log(`[${new Date().toISOString()}] [${category}] ${message}`);
+}
+const rejectLog = {};
+function reject(socket, event, reason) {
+    const p = players[socket.id];
+    const key = socket.id + ':' + event;
+    const now = Date.now();
+    if (!rejectLog[key] || now - rejectLog[key] > 10000) {
+        rejectLog[key] = now;
+        slog('WARN', `${p ? p.nick : '?'}: odrzucono ${event} (${reason})`);
+    }
+}
 // Owiń handler socketu w try/catch — ostatnia linia obrony przed crashem serwera.
 function onSafe(socket, event, fn) {
     socket.on(event, (data) => {
-        try { fn(data); } catch (err) { console.error('[socket]', event, 'blad:', err && err.message); }
+        try { fn(data); } catch (err) { slog('ERROR', `[socket] ${event}: ${err && err.message}`); }
     });
 }
 // Wspolna logika smierci obcego z eventu UFO (K5): uzywana przez strzal
@@ -43,6 +62,7 @@ function killEventAlien(m) {
         if (eventAliensAlive <= 0 && !ufoDoorUnlocked) {
             ufoDoorUnlocked = true;
             io.emit('chatMessage', { id: 'SYSTEM', nick: 'STORY', text: 'Zabezpieczenia padły. Kliknij na drzwi (PPM), aby wejść.' });
+            slog('EVENT', 'Drzwi UFO odblokowane (wszyscy obcy z eventu pokonani).');
         }
     }
 }
@@ -73,12 +93,13 @@ let eventAliensAlive = 0;
 let ufoDoorUnlocked = false;
 let moonUfoBuilt = false;
 let marsBaseBuilt = false;
+let prevBloodMoon = false;
 
 function shutdownServer() {
     io.emit('chatMessage', { id: 'SERVER', nick: '[SERWER]', text: 'Zamykanie serwera...' });
     saveAllPlayers(players, () => {
         saveWorldChanges(dimensions, () => {
-            log('SYSTEM', 'STOP');
+            slog('SYSTEM', 'STOP');
             process.exit(0);
         });
     });
@@ -140,6 +161,7 @@ function takeDamage(playerId, amount) {
         p.hp = 0;
         p.isDead = true;
         io.emit('chatMessage', { id: 'SYSTEM', nick: 'INFO', text: `${p.nick} zginął.` });
+        slog('GAME', `Śmierć gracza ${p.nick} (${p.dimension})`);
     }
 }
 
@@ -204,6 +226,7 @@ function triggerUfoEvent() {
     
     isUfoEventTriggered = true;
     const p = players[playerIds[Math.floor(Math.random() * playerIds.length)]];
+    slog('EVENT', `Event UFO: kraksa w pobliżu gracza ${p.nick}.`);
     const spawnDirection = Math.random() < 0.5 ? -1 : 1;
     const spawnGridX = Math.floor(p.x / TILE_SIZE) + (spawnDirection * 15);
     const gridY = getSurfaceGridY(spawnGridX, 'earth');
@@ -228,6 +251,7 @@ function triggerUfoEvent() {
             };
         }
         io.emit('chatMessage', { id: 'SYSTEM', nick: 'INFO', text: 'Obcy statek wylądował i otworzył luki!' });
+        slog('EVENT', 'UFO wylądowało, 3 obcych z eventu na mapie.');
     }, 6000);
 }
 
@@ -274,9 +298,11 @@ setInterval(() => {
     wormholeTimer++;
     if (wormholeTimer === 9000) {
         isWormholeActive = true;
+        slog('EVENT', 'Tunel czasoprzestrzenny aktywny (portale działają).');
         io.emit('chatMessage', { id: 'SYSTEM', nick: 'INFO', text: 'Księżyc zbliża się do tunelu czasoprzestrzennego. Okno portali zostało aktywowane!' });
     } else if (wormholeTimer >= 10000) {
         isWormholeActive = false;
+        slog('EVENT', 'Tunel czasoprzestrzenny nieaktywny (portale uśpione).');
         wormholeTimer = 0;
         io.emit('chatMessage', { id: 'SYSTEM', nick: 'INFO', text: 'Oddalamy się od anomalii. Portale zostały dezaktywowane i uśpione.' });
     }
@@ -284,10 +310,13 @@ setInterval(() => {
     const progress = gameTime / DAY_DURATION;
     const isNight = progress > 0.8 || progress < 0.2;
     let isBloodMoon = isNight && daysPassed > 0 && (daysPassed % 3 === 0);
+    if (isBloodMoon && !prevBloodMoon) slog('EVENT', `Krwawy Księżyc (dzień ${daysPassed}, więcej mobów).`);
+    prevBloodMoon = isBloodMoon;
 
     if (gameTime % 600 === 0) {
         saveAllPlayers(players);
         saveWorldChanges(dimensions);
+        slog('SYSTEM', `Autozapis: ${Object.keys(players).length} graczy online.`);
     }
 
     if (gameTime % 15 === 0) {
@@ -705,6 +734,7 @@ function handleCommand(socket, msg) {
                 const oldNick = players[socket.id].nick;
                 if (oldNick !== "Gracz") savePlayer(oldNick, players[socket.id].x, players[socket.id].y, players[socket.id].dimension, players[socket.id].inventory);
                 players[socket.id].nick = newNick;
+                slog('JOIN', `${oldNick} zmienił nick na ${newNick}.`);
                 io.emit('playerNickUpdate', { id: socket.id, nick: newNick });
                 socket.emit('chatMessage', { id: 'SYSTEM', nick: 'INFO', text: `Zmieniono nick na ${newNick}` });
             }
@@ -715,8 +745,10 @@ function handleCommand(socket, msg) {
             // K3: te komendy tylko dla adminow (ADMIN_NICKS).
             if (!isAdmin(socket)) {
                 socket.emit('chatMessage', { id: 'SYSTEM', nick: 'INFO', text: 'Brak uprawnień do tej komendy.' });
+                slog('WARN', `${players[socket.id] ? players[socket.id].nick : '?'}: odmowa komendy /${cmd} (brak uprawnień).`);
                 break;
             }
+            slog('CMD', `${players[socket.id] ? players[socket.id].nick : '?'}: /${cmd} ${args.join(' ')}`);
             if (cmd === 'tp') {
                 if (args.length >= 2 && players[socket.id]) {
                     const gx = Number(args[0]);
@@ -766,12 +798,13 @@ io.on('connection', (socket) => {
 
     onSafe(socket, 'setNick', (data) => {
         if (players[socket.id]) {
-            if (!isObj(data) || typeof data.nick !== 'string') return;
+            if (!isObj(data) || typeof data.nick !== 'string') { reject(socket, 'setNick', 'zły typ danych'); return; }
             const cleanNick = data.nick.trim().substring(0, 15);
             if (!cleanNick || cleanNick === 'Gracz') return;
             // K2: nie pozwol dolaczyc pod nickiem juz zajetym przez kogos innego.
             if (isNickTaken(cleanNick, socket.id)) {
                 socket.emit('chatMessage', { id: 'SYSTEM', nick: 'INFO', text: `Nick ${cleanNick} jest już zajęty przez innego gracza.` });
+                slog('WARN', `Nick ${cleanNick} już zajęty — odrzucono dołączenie.`);
                 return;
             }
             players[socket.id].nick = cleanNick;
@@ -806,12 +839,14 @@ io.on('connection', (socket) => {
                     socket.emit('inventoryUpdate', players[socket.id].inventory);
                     socket.emit('chatMessage', { id: 'SYSTEM', nick: 'STORY', text: storyText });
                     socket.emit('chatMessage', { id: 'SYSTEM', nick: 'INFO', text: `Witaj ponownie, ${cleanNick}!` });
+                    slog('JOIN', `${cleanNick} (${players[socket.id].characterClass}) powrócił do gry (${players[socket.id].dimension}).`);
                     socket.broadcast.emit('chatMessage', { id: 'SYSTEM', nick: 'INFO', text: `${cleanNick} powrócił do gry!` });
                 } else {
                     players[socket.id].inventory = { 999: 1 };
                     socket.emit('inventoryUpdate', players[socket.id].inventory);
                     socket.emit('chatMessage', { id: 'SYSTEM', nick: 'STORY', text: storyText });
                     io.emit('chatMessage', { id: 'SYSTEM', nick: 'INFO', text: `${cleanNick} dołączył do serwera!` });
+                    slog('JOIN', `${cleanNick} (${players[socket.id].characterClass}) dołączył do serwera.`);
                 }
             });
         }
@@ -823,7 +858,7 @@ io.on('connection', (socket) => {
             // D2: interakcja tylko z kafelkiem w zasiegu (max 5 kratek, jak BUILD_RANGE).
             const pgx = Math.floor((players[socket.id].x + players[socket.id].width / 2) / TILE_SIZE);
             const pgy = Math.floor((players[socket.id].y + players[socket.id].height / 2) / TILE_SIZE);
-            if (Math.abs(data.x - pgx) > 5 || Math.abs(data.y - pgy) > 5) return;
+            if (Math.abs(data.x - pgx) > 5 || Math.abs(data.y - pgy) > 5) { reject(socket, 'interact', 'kafelek poza zasięgiem 5 kratek'); return; }
             const dim = players[socket.id].dimension;
             const tile = getTile(data.x, data.y, dimensions[dim].chunks, dimensions[dim].worldChanges);
             
@@ -835,12 +870,14 @@ io.on('connection', (socket) => {
                         players[socket.id].isFlying = true;
                         players[socket.id].flightTimer = 180; 
                         players[socket.id].flightDestination = 'moon';
+                        slog('GAME', `${players[socket.id].nick} leci na Księżyc.`);
                         socket.emit('chatMessage', { id: 'SYSTEM', nick: 'STORY', text: 'Inicjalizacja lotu...' });
                     }
                 } else if (dim === 'moon') {
                     players[socket.id].isFlying = true;
                     players[socket.id].flightTimer = 180; 
                     players[socket.id].flightDestination = 'earth';
+                    slog('GAME', `${players[socket.id].nick} wraca na Ziemię.`);
                     socket.emit('chatMessage', { id: 'SYSTEM', nick: 'STORY', text: 'Inicjalizacja powrotu...' });
                 }
             } else if (tile === 15 && !players[socket.id].isFlying) {
@@ -848,6 +885,7 @@ io.on('connection', (socket) => {
                     players[socket.id].isFlying = true;
                     players[socket.id].flightTimer = 180; 
                     players[socket.id].flightDestination = dim === 'mars' ? 'moon' : 'mars';
+                    slog('GAME', `${players[socket.id].nick} skacze przez portal (${dim} -> ${players[socket.id].flightDestination}).`);
                     socket.emit('chatMessage', { id: 'SYSTEM', nick: 'PORTAL', text: 'Zainicjowano skok przez tunel czasoprzestrzenny...' });
                 } else {
                     socket.emit('chatMessage', { id: 'SYSTEM', nick: 'PORTAL', text: 'Brak zasilania. Tunel czasoprzestrzenny jest obecnie poza zasięgiem.' });
@@ -871,7 +909,7 @@ io.on('connection', (socket) => {
     });
 
     onSafe(socket, 'chatMessage', (msg) => {
-        if (typeof msg !== 'string' || !msg) return;
+        if (typeof msg !== 'string' || !msg) { reject(socket, 'chatMessage', 'wiadomość nie jest tekstem'); return; }
         const cleanMsg = msg.trim().substring(0, 100);
         if (cleanMsg.startsWith('/')) handleCommand(socket, cleanMsg);
         else {
@@ -913,14 +951,14 @@ io.on('connection', (socket) => {
     onSafe(socket, 'shoot', (target) => {
         const shooter = players[socket.id];
         if (!shooter || shooter.isDead || shooter.isFlying) return;
-        if (!isObj(target) || !isFiniteNum(target.x) || !isFiniteNum(target.y)) return;
+        if (!isObj(target) || !isFiniteNum(target.x) || !isFiniteNum(target.y)) { reject(socket, 'shoot', 'złe współrzędne celu'); return; }
         // K4: strzal tylko z laserem (999) w ekwipunku, w zasiegu 600 px,
         // z linia wzroku i co najwyzej raz na 250 ms.
-        if (!shooter.inventory || (shooter.inventory[999] || 0) <= 0) return;
+        if (!shooter.inventory || (shooter.inventory[999] || 0) <= 0) { reject(socket, 'shoot', 'brak lasera (999) w ekwipunku'); return; }
         const sx = shooter.x + shooter.width / 2;
         const sy = shooter.y + shooter.height / 2;
-        if (Math.hypot(target.x - sx, target.y - sy) > 600) return;
-        if (!hasLineOfSightPoints(sx, sy, target.x, target.y, dimensions[shooter.dimension].chunks, dimensions[shooter.dimension].worldChanges)) return;
+        if (Math.hypot(target.x - sx, target.y - sy) > 600) { reject(socket, 'shoot', 'cel dalej niż 600 px'); return; }
+        if (!hasLineOfSightPoints(sx, sy, target.x, target.y, dimensions[shooter.dimension].chunks, dimensions[shooter.dimension].worldChanges)) { reject(socket, 'shoot', 'brak linii wzroku'); return; }
         const now = Date.now();
         if (shooter.lastShotAt && now - shooter.lastShotAt < 250) return;
         shooter.lastShotAt = now;
@@ -955,15 +993,15 @@ io.on('connection', (socket) => {
     onSafe(socket, 'blockUpdate', (data) => {
         const p = players[socket.id];
         if (!p || p.isDead || p.isFlying) return;
-        if (!isObj(data) || !isInt(data.x) || !isInt(data.y) || !isInt(data.type)) return;
+        if (!isObj(data) || !isInt(data.x) || !isInt(data.y) || !isInt(data.type)) { reject(socket, 'blockUpdate', 'złe dane bloku'); return; }
         // D1: tylko prawdziwe bloki 0 (kopanie) lub 1-19; 999 i inne odrzucone.
-        if (data.type < 0 || data.type > 19) return;
+        if (data.type < 0 || data.type > 19) { reject(socket, 'blockUpdate', `niedozwolony typ bloku ${data.type}`); return; }
 
         const { x, y, type } = data;
         // D1: kopanie/budowanie tylko w zasiegu 5 kratek od gracza.
         const pgx = Math.floor((p.x + p.width / 2) / TILE_SIZE);
         const pgy = Math.floor((p.y + p.height / 2) / TILE_SIZE);
-        if (Math.abs(x - pgx) > 5 || Math.abs(y - pgy) > 5) return;
+        if (Math.abs(x - pgx) > 5 || Math.abs(y - pgy) > 5) { reject(socket, 'blockUpdate', 'blok poza zasięgiem 5 kratek'); return; }
         const dim = p.dimension;
         const currentTile = getTile(x, y, dimensions[dim].chunks, dimensions[dim].worldChanges);
         if (currentTile === 99) return;
@@ -1035,9 +1073,10 @@ io.on('connection', (socket) => {
                 savePlayer(p.nick, p.x, p.y, p.dimension, p.inventory);
             }
             io.emit('chatMessage', { id: 'SYSTEM', nick: 'INFO', text: `${p.nick} opuścił serwer.` });
+            slog('JOIN', `${p.nick} opuścił serwer.`);
             delete players[socket.id];
         }
     });
 });
 
-http.listen(3000, () => console.log('OK'));
+http.listen(3000, () => slog('SYSTEM', 'Serwer wystartował na porcie 3000.'));
