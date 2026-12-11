@@ -22,7 +22,9 @@ const db = new sqlite3.Database(path.join(dbDir, 'game.db'), (err) => {
                 // jest ignorowany, tak jak przy inventory powyżej.
                 db.run("ALTER TABLE players ADD COLUMN quest_index INTEGER DEFAULT 0", () => {
                     db.run("ALTER TABLE players ADD COLUMN quest_progress INTEGER DEFAULT 0", () => {
-                        db.run("ALTER TABLE players ADD COLUMN visited_mars INTEGER DEFAULT 0", () => {});
+                        db.run("ALTER TABLE players RENAME COLUMN visited_mars TO visited_chrona", () => {
+                        db.run("ALTER TABLE players ADD COLUMN visited_chrona INTEGER DEFAULT 0", () => {});
+                    });
                     });
                 });
             });
@@ -31,7 +33,7 @@ const db = new sqlite3.Database(path.join(dbDir, 'game.db'), (err) => {
     }
 });
 
-// quest (opcjonalny): { questIndex, questProgress, visitedMars } — postęp
+// quest (opcjonalny): { questIndex, questProgress, visitedChrona } — postęp
 // fabuły gracza; bez niego zapisywane są zera (np. zapis pod starym nickiem).
 function savePlayer(nick, x, y, dimension, inventory, quest) {
     if (nick && nick !== "Gracz") {
@@ -40,21 +42,22 @@ function savePlayer(nick, x, y, dimension, inventory, quest) {
         const q = quest || {};
         const qi = Number.isInteger(q.questIndex) ? q.questIndex : 0;
         const qp = Number.isInteger(q.questProgress) ? q.questProgress : 0;
-        const vm = q.visitedMars ? 1 : 0;
-        db.run("INSERT OR REPLACE INTO players (nick, x, y, dimension, inventory, quest_index, quest_progress, visited_mars) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", [nick, x, y, dim, inv, qi, qp, vm]);
+        const vm = q.visitedChrona ? 1 : 0;
+        db.run("INSERT OR REPLACE INTO players (nick, x, y, dimension, inventory, quest_index, quest_progress, visited_chrona) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", [nick, x, y, dim, inv, qi, qp, vm]);
     }
 }
 
 function loadPlayer(nick, callback) {
-    db.get("SELECT x, y, dimension, inventory, quest_index, quest_progress, visited_mars FROM players WHERE nick = ?", [nick], (err, row) => {
-        if (!err) { callback(null, row); return; }
+    db.get("SELECT x, y, dimension, inventory, quest_index, quest_progress, visited_chrona FROM players WHERE nick = ?", [nick], (err, row) => {
+        if (!err) { if (row && row.dimension === 'mars') row.dimension = 'chrona'; callback(null, row); return; }
         // Kolumny questów mogą jeszcze nie istnieć (migracja w trakcie startu
         // albo stara baza) — wtedy odczytaj bez nich i zwróć postęp zerowy.
         db.get("SELECT x, y, dimension, inventory FROM players WHERE nick = ?", [nick], (err2, row2) => {
             if (err2 || !row2) { callback(err2 || null, row2); return; }
+            if (row2.dimension === 'mars') row2.dimension = 'chrona';
             row2.quest_index = 0;
             row2.quest_progress = 0;
-            row2.visited_mars = 0;
+            row2.visited_chrona = 0;
             callback(null, row2);
         });
     });
@@ -70,8 +73,8 @@ function saveAllPlayers(players, callback) {
                 const inv = JSON.stringify(p.inventory || { 999: 1 });
                 const qi = Number.isInteger(p.questIndex) ? p.questIndex : 0;
                 const qp = Number.isInteger(p.questProgress) ? p.questProgress : 0;
-                const vm = p.visitedMars ? 1 : 0;
-                db.run("INSERT OR REPLACE INTO players (nick, x, y, dimension, inventory, quest_index, quest_progress, visited_mars) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", [p.nick, p.x, p.y, dim, inv, qi, qp, vm]);
+                const vm = p.visitedChrona ? 1 : 0;
+                db.run("INSERT OR REPLACE INTO players (nick, x, y, dimension, inventory, quest_index, quest_progress, visited_chrona) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", [p.nick, p.x, p.y, dim, inv, qi, qp, vm]);
             }
         }
         db.run("COMMIT", callback);
@@ -91,12 +94,26 @@ function saveWorldChanges(dimensions, callback) {
 
 function loadWorldChanges(callback) {
     db.all("SELECT dimension, changes FROM world_data", [], (err, rows) => {
-        let data = { earth: {}, moon: {}, mars: {} };
+        let data = { earth: {}, moon: {}, chrona: {} };
         if (rows) {
             rows.forEach(row => {
                 // Wiersz 'meta' to nie wymiar — to metadane eventów (patrz saveMeta/loadMeta).
                 if (row.dimension === 'meta') return;
-                if (row.changes) data[row.dimension] = JSON.parse(row.changes);
+                // Migracja wymiaru: stary wiersz 'mars' to teraz 'chrona'.
+                // Po migracji stary wiersz jest usuwany, żeby nie wracał.
+                // M1: uszkodzony JSON nie wywala wczytywania świata.
+                if (row.dimension === 'mars') {
+                    if (row.changes) {
+                        try { data.chrona = JSON.parse(row.changes); }
+                        catch (e) { console.error('[loadWorldChanges] uszkodzony zapis wymiaru mars — pomijam'); }
+                    }
+                    db.run("DELETE FROM world_data WHERE dimension = 'mars'");
+                    return;
+                }
+                if (row.changes) {
+                    try { data[row.dimension] = JSON.parse(row.changes); }
+                    catch (e) { console.error(`[loadWorldChanges] uszkodzony zapis wymiaru ${row.dimension} — pomijam, wymiar startuje pusty`); }
+                }
             });
         }
         callback(data);
@@ -106,7 +123,7 @@ function loadWorldChanges(callback) {
 // --- Metadane świata (jednorazowe eventy + czas świata) ---
 // Przechowywane w tej samej tabeli world_data, w wierszu dimension='meta',
 // kolumna changes = JSON {ufoEventTriggered, ufoDoorUnlocked, moonUfoBuilt,
-// marsBaseBuilt, gameTime, daysPassed, wormholeTimer}.
+// chronaBaseBuilt, gameTime, daysPassed, wormholeTimer}.
 // Dzięki temu event UFO jest jednorazowy na świat, a cykl dnia/nocy i tunel
 // czasoprzestrzenny kontynuują się po restarcie zamiast zaczynać od dnia 0.
 function saveMeta(state, callback) {
@@ -115,7 +132,7 @@ function saveMeta(state, callback) {
 }
 
 function loadMeta(callback) {
-    const empty = { ufoEventTriggered: false, ufoDoorUnlocked: false, moonUfoBuilt: false, marsBaseBuilt: false, gameTime: 4000, daysPassed: 0, wormholeTimer: 0 };
+    const empty = { ufoEventTriggered: false, ufoDoorUnlocked: false, moonUfoBuilt: false, chronaBaseBuilt: false, gameTime: 4000, daysPassed: 0, wormholeTimer: 0 };
     db.get("SELECT changes FROM world_data WHERE dimension = 'meta'", [], (err, row) => {
         if (err || !row || !row.changes) { callback(empty); return; }
         try {
@@ -124,7 +141,7 @@ function loadMeta(callback) {
                 ufoEventTriggered: !!parsed.ufoEventTriggered,
                 ufoDoorUnlocked: !!parsed.ufoDoorUnlocked,
                 moonUfoBuilt: !!parsed.moonUfoBuilt,
-                marsBaseBuilt: !!parsed.marsBaseBuilt,
+                chronaBaseBuilt: !!parsed.chronaBaseBuilt || !!parsed.marsBaseBuilt, // stara meta (sprzed przemianowania) trzymała flagę pod starą nazwą
                 // Stara meta (sprzed 0.2.8) nie ma czasu świata — wtedy domyślne.
                 gameTime: Number.isFinite(parsed.gameTime) ? parsed.gameTime : 4000,
                 daysPassed: Number.isFinite(parsed.daysPassed) ? parsed.daysPassed : 0,

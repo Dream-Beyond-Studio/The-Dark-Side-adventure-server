@@ -21,10 +21,10 @@ function applyPhysics(entity, dimensions, takeDamageCallback) {
     const chunks = dimensions[dim].chunks;
     const worldChanges = dimensions[dim].worldChanges;
 
-    // D5: Mars ma NIZSZA grawitacje niz Ziemia (0.5 * GRAVITY), Ksiezyc 0.3x.
-    // Wczesniej Mars dostawal pelne GRAVITY w applyPhysics + dodatkowe
+    // D5: Chrona ma NIZSZA grawitacje niz Ziemia (0.5 * GRAVITY), Ksiezyc 0.3x.
+    // Wczesniej Chrona dostawala pelne GRAVITY w applyPhysics + dodatkowe
     // velY += 0.3 w server.js, czyli 0.8/tick — wiecej niz na Ziemi.
-    const currentGravity = (dim === 'moon') ? GRAVITY * 0.3 : (dim === 'mars') ? GRAVITY * 0.5 : GRAVITY;
+    const currentGravity = (dim === 'moon') ? GRAVITY * 0.3 : (dim === 'chrona') ? GRAVITY * 0.5 : GRAVITY;
 
     const gridX = Math.floor((entity.x + entity.width/2) / TILE_SIZE);
     const centerY = Math.floor((entity.y + entity.height/2) / TILE_SIZE);
@@ -56,10 +56,18 @@ function applyPhysics(entity, dimensions, takeDamageCallback) {
             entity.grounded = true;
 
             if (entity.isPlayer && entity.highestY !== undefined && !entity.isDead && dim === 'earth') {
-                const fallDist = (entity.y - entity.highestY) / TILE_SIZE;
-                if (fallDist > 6) {
-                    const dmg = Math.floor((fallDist - 6) * 10);
-                    if (dmg > 0 && takeDamageCallback) takeDamageCallback(entity.id, dmg);
+                // M8: woda amortyzuje upadek — lądowanie w wodzie (kafelek
+                // 12 pod stopami) nie zadaje obrażeń od upadku. Sprawdzenie
+                // tu, a nie tylko entity.inWater, bo przy szybkim spadku
+                // i płytkiej wodzie inWater z początku ticku może być false.
+                const feetTile = getTile(Math.floor((entity.x + entity.width / 2) / TILE_SIZE), Math.floor((entity.y + entity.height - 1) / TILE_SIZE), chunks, worldChanges);
+                if (feetTile === 12) { entity.highestY = undefined; }
+                else {
+                    const fallDist = (entity.y - entity.highestY) / TILE_SIZE;
+                    if (fallDist > 6) {
+                        const dmg = Math.floor((fallDist - 6) * 10);
+                        if (dmg > 0 && takeDamageCallback) takeDamageCallback(entity.id, dmg);
+                    }
                 }
             }
             entity.highestY = undefined;

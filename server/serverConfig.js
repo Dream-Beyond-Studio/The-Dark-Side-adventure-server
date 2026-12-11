@@ -4,6 +4,8 @@ const MAP_HEIGHT = 128;
 const SEA_LEVEL = 60;
 const GRAVITY = 0.5;
 const DAY_DURATION = 14400;
+// Dylatacja czasu na Chronie: 1 doba na Chronie = 3 doby na Ziemi.
+const CHRONA_TIME_RATE = 3;
 
 const MOBS_CONFIG = { 
     cow: { width: 40, height: 28, speed: 1.2, jumpForce: -8, maxHp: 50 },
@@ -23,5 +25,5 @@ const RECIPES = [
 ];
 
 module.exports = {
-    TILE_SIZE, CHUNK_SIZE, MAP_HEIGHT, SEA_LEVEL, GRAVITY, DAY_DURATION, MOBS_CONFIG, RECIPES
+    TILE_SIZE, CHUNK_SIZE, MAP_HEIGHT, SEA_LEVEL, GRAVITY, DAY_DURATION, CHRONA_TIME_RATE, MOBS_CONFIG, RECIPES
 };

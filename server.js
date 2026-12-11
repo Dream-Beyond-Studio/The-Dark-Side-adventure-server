@@ -2,15 +2,15 @@ const express = require('express');
 const app = express();
 const http = require('http').createServer(app);
 const io = require('socket.io')(http, { cors: { origin: "*" } });
-const path = require('path');
 const readline = require('readline');
 
-const { TILE_SIZE, CHUNK_SIZE, MAP_HEIGHT, DAY_DURATION, MOBS_CONFIG, RECIPES } = require('./server/serverConfig');
+const { TILE_SIZE, CHUNK_SIZE, MAP_HEIGHT, DAY_DURATION, CHRONA_TIME_RATE, MOBS_CONFIG, RECIPES } = require('./server/serverConfig');
 const { log, savePlayer, loadPlayer, saveAllPlayers, saveWorldChanges, loadWorldChanges, saveMeta, loadMeta } = require('./server/database');
 const { generateChunkData, getTerrainHeight } = require('./server/worldGenerator');
 const { applyPhysics, getTile } = require('./server/physics');
 
-app.use(express.static(path.join(__dirname, 'public')));
+// M10: usunieto martwe app.use(express.static('public')) — katalog public/
+// nie istnieje w repo serwera, wiec serwowanie statyczne nic nie robilo.
 
 // Lista adminow (komendy /tp, /ufo, /spawnufo) z zmiennej srodowiskowej,
 // np. ADMIN_NICKS="Patryk360,InnyNick" node server.js
@@ -82,7 +82,7 @@ function killEventAlien(m) {
 // --- FABUŁA (prequel do gry Unity "The Dark Side") ---
 // Łańcuch 7 liniowych questów, jeden aktywny naraz na gracza.
 // Postęp jest zapisywany w bazie SQLite (tabela players: quest_index,
-// quest_progress, visited_mars) — wracający gracz kontynuuje fabułę.
+// quest_progress, visited_chrona) — wracający gracz kontynuuje fabułę.
 // sawBloodMoon to flaga chwilowa (tylko w trakcie nocy Krwawego Księżyca)
 // i celowo nie jest zapisywana.
 const QUESTS = [
@@ -91,7 +91,7 @@ const QUESTS = [
     { id: 'q3_base',      act: 3, title: 'Baza',           description: 'Zbuduj wieżyczkę (tylko inżynier)',       target: 1 },
     { id: 'q4_bloodmoon', act: 3, title: 'Krwawy Księżyc', description: 'Przetrwaj Krwawy Księżyc',                target: 1 },
     { id: 'q5_moon',      act: 4, title: 'Księżyc',        description: 'Dotrzyj na Księżyc',                      target: 1 },
-    { id: 'q6_mars',      act: 5, title: 'Mars',           description: 'Dotrzyj na Marsa',                        target: 1 },
+    { id: 'q6_chrona',    act: 5, title: 'Chrona',         description: 'Dotrzyj na Chronę',                      target: 1 },
     { id: 'q7_silence',   act: 6, title: 'Cisza',          description: 'Wróć na Ziemię',                          target: 1 },
 ];
 // Teksty STORY: [0] = start q1, [i] = ukończenie q(i) i start q(i+1), [7] = koniec fabuły.
@@ -101,8 +101,8 @@ const QUEST_TEXTS = [
     'Obcy pokonani, drzwi statku otwarte. Zbuduj bazę i wieżyczkę, zanim nadejdzie noc.',
     'Baza gotowa. Czujniki pokazują, że tej nocy będzie inaczej...',
     'Przeżyliście Krwawy Księżyc. Drzwi UFO prowadzą na Księżyc — lećcie.',
-    'Laboratorium obcych na Księżycu. Portal prowadzi dalej — na Marsa.',
-    'Mars. Obcy byli tu dużo wcześniej niż my. Wracajcie na Ziemię.',
+    'Laboratorium obcych na Księżycu. Portal prowadzi dalej — na Chronę.',
+    'Chrona. Obcy byli tu dużo wcześniej niż my. Wracajcie na Ziemię.',
     'Wróciliście. Przełożeni przejęli wszystkie nagrania. Oficjalnie nic się nie wydarzyło.',
 ];
 function storyTo(socketId, text) {
@@ -146,7 +146,7 @@ function completeQuest(p, socketId) {
 // postęp nie przepadł przy crashu serwera przed autozapisem (co 600 ticków).
 function saveQuestProgress(p) {
     if (!p || !p.nick || p.nick === "Gracz") return;
-    savePlayer(p.nick, p.x, p.y, p.dimension, p.inventory, { questIndex: p.questIndex, questProgress: p.questProgress, visitedMars: p.visitedMars });
+    savePlayer(p.nick, p.x, p.y, p.dimension, p.inventory, { questIndex: p.questIndex, questProgress: p.questProgress, visitedChrona: p.visitedChrona });
 }
 // Postęp q1 (diamenty w ekwipunku). Wywoływane po wykopaniu bloku.
 function checkQuestProgress(p, socketId) {
@@ -159,9 +159,14 @@ function checkQuestProgress(p, socketId) {
 // Postęp q5/q6/q7 — wywoływane, gdy lot się kończy i wymiar się zmienia.
 function checkQuestDimension(p, socketId) {
     if (p.questIndex === 4 && p.dimension === 'moon') completeQuest(p, socketId);
-    else if (p.questIndex === 5 && p.dimension === 'mars') completeQuest(p, socketId);
-    else if (p.questIndex === 6 && p.dimension === 'earth' && p.visitedMars) completeQuest(p, socketId);
+    else if (p.questIndex === 5 && p.dimension === 'chrona') completeQuest(p, socketId);
+    else if (p.questIndex === 6 && p.dimension === 'earth' && p.visitedChrona) completeQuest(p, socketId);
 }
+
+// K6: kafelki, które moby mogą niszczyć, gdy blokują im drogę (drewno,
+// liście, deski). Drzwi UFO (14), portal (15) i metal UFO (13) celowo
+// poza tą listą — są dla mobów niezniszczalne.
+const MOB_BREAKABLE = new Set([3, 4, 10]);
 
 let players = {};
 let mobs = {};
@@ -169,26 +174,101 @@ let mobIdCounter = 0;
 let gameTime = 4000;
 let daysPassed = 0;
 
+// --- DYLATACJA CZASU NA CHRONIE ---
+// 1 doba na Chronie = CHRONA_TIME_RATE dób na Ziemi (stała w serverConfig.js).
+// Czas spędzony na Chronie jest liczony w tickach zegara świata
+// (gameTime + daysPassed * DAY_DURATION) od przylotu (p.chronaEnteredAt,
+// tylko w pamięci — NIE jest zapisywany w bazie). Przy powrocie lotem
+// zegar świata przeskakuje o dodatkowy czas:
+//   extra = czasNaChronie * (CHRONA_TIME_RATE - 1).
+// Zegar jest globalny, więc skok dotyczy wszystkich graczy (zamierzone,
+// zgodne z fabułą). Dylatacja dotyczy TYLKO powrotu lotem — respawn po
+// śmierci jej nie wywołuje. Po restarcie serwera gracz zastany na Chronie
+// dostaje chronaEnteredAt = "teraz" (moment wczytania), więc czas sprzed
+// restartu nie jest doliczany.
+function worldTimeTotal() { return daysPassed * DAY_DURATION + gameTime; }
+function advanceWorldTime(extraTicks) {
+    const total = worldTimeTotal() + extraTicks;
+    daysPassed = Math.floor(total / DAY_DURATION);
+    gameTime = total % DAY_DURATION;
+}
+function pluralForm(n, one, few, many) {
+    if (n === 1) return one;
+    const d10 = n % 10, d100 = n % 100;
+    if (d10 >= 2 && d10 <= 4 && (d100 < 12 || d100 > 14)) return few;
+    return many;
+}
+function formatGameDuration(ticks) {
+    const days = Math.floor(ticks / DAY_DURATION);
+    const rest = ticks % DAY_DURATION;
+    const hours = Math.floor((rest / DAY_DURATION) * 24);
+    const minutes = Math.floor(((rest / DAY_DURATION) * 24 * 60) % 60);
+    const parts = [];
+    if (days > 0) parts.push(`${days} ${pluralForm(days, 'dobę', 'doby', 'dób')}`);
+    if (hours > 0) parts.push(`${hours} ${pluralForm(hours, 'godzinę', 'godziny', 'godzin')}`);
+    if (minutes > 0) parts.push(`${minutes} ${pluralForm(minutes, 'minutę', 'minuty', 'minut')}`);
+    return parts.length > 0 ? parts.join(' i ') : 'mniej niż minutę';
+}
+// Wywoływane przy lądowaniu lotu, gdy gracz OPUSZCZA Chronę (przed zmianą
+// p.dimension na wymiar docelowy). Przesuwa globalny zegar świata.
+function applyChronaDilation(p, socketId) {
+    if (!p || p.dimension !== 'chrona') return;
+    const enteredAt = Number.isFinite(p.chronaEnteredAt) ? p.chronaEnteredAt : worldTimeTotal();
+    const spent = Math.max(0, worldTimeTotal() - enteredAt);
+    p.chronaEnteredAt = null;
+    if (spent <= 0) return;
+    const extra = spent * (CHRONA_TIME_RATE - 1);
+    advanceWorldTime(extra);
+    const earthTime = spent * CHRONA_TIME_RATE;
+    storyTo(socketId, `Spędziłeś ${formatGameDuration(spent)} na Chronie. Na Ziemi minęło ${formatGameDuration(earthTime)}.`);
+    slog('GAME', `${p.nick} wrócił z Chrony: ${spent} ticków na Chronie, zegar świata +${extra} ticków (dzień ${daysPassed}, gameTime ${gameTime}).`);
+    saveEventMeta();
+}
+
 let wormholeTimer = 0;
 let isWormholeActive = false;
 
 let dimensions = {
     earth: { chunks: {}, worldChanges: {}, chunkQueue: new Set() },
     moon: { chunks: {}, worldChanges: {}, chunkQueue: new Set() },
-    mars: { chunks: {}, worldChanges: {}, chunkQueue: new Set() }
+    chrona: { chunks: {}, worldChanges: {}, chunkQueue: new Set() }
 };
+
+// D7: flaga „brudnego" świata na wymiar — zapis do bazy (JSON.stringify
+// całego worldChanges) robi się tylko, gdy od ostatniego zapisu coś się
+// zmieniło. setWorldTile to jedyne miejsce zapisu do worldChanges.
+let worldDirty = { earth: false, moon: false, chrona: false };
+function setWorldTile(dim, x, y, type) {
+    dimensions[dim].worldChanges[`${x},${y}`] = type;
+    worldDirty[dim] = true;
+    io.emit('blockUpdate', { x, y, type, dimension: dim });
+}
+
+// D7: dołączający gracz dostaje tylko chunki w pobliżu (promień
+// JOIN_CHUNK_RADIUS chunków od spawnu/lądowania), a nie cały wymiar.
+// Resztę dociąga istniejący mechanizm chunkQueue/newChunk.
+const JOIN_CHUNK_RADIUS = 3;
+function nearbyChunks(dim, centerChunkX, radius = JOIN_CHUNK_RADIUS) {
+    const out = {};
+    const chunks = dimensions[dim].chunks;
+    for (const key in chunks) {
+        const cx = Number(key);
+        if (Number.isFinite(cx) && Math.abs(cx - centerChunkX) <= radius) out[key] = chunks[key];
+    }
+    return out;
+}
 
 loadWorldChanges((data) => {
     if (data.earth) dimensions.earth.worldChanges = data.earth;
     if (data.moon) dimensions.moon.worldChanges = data.moon;
-    if (data.mars) dimensions.mars.worldChanges = data.mars;
+    if (data.chrona) dimensions.chrona.worldChanges = data.chrona;
 });
 
 let isUfoEventTriggered = false;
 let eventAliensAlive = 0;
 let ufoDoorUnlocked = false;
 let moonUfoBuilt = false;
-let marsBaseBuilt = false;
+let chronaBaseBuilt = false;
 let prevBloodMoon = false;
 
 // Jednorazowe eventy i czas świata są zapisywane w bazie (wiersz 'meta'
@@ -200,7 +280,7 @@ loadMeta((meta) => {
     isUfoEventTriggered = meta.ufoEventTriggered;
     ufoDoorUnlocked = meta.ufoDoorUnlocked;
     moonUfoBuilt = meta.moonUfoBuilt;
-    marsBaseBuilt = meta.marsBaseBuilt;
+    chronaBaseBuilt = meta.chronaBaseBuilt;
     gameTime = meta.gameTime;
     daysPassed = meta.daysPassed;
     wormholeTimer = meta.wormholeTimer;
@@ -218,7 +298,7 @@ function saveEventMeta(callback) {
         ufoEventTriggered: isUfoEventTriggered,
         ufoDoorUnlocked: ufoDoorUnlocked,
         moonUfoBuilt: moonUfoBuilt,
-        marsBaseBuilt: marsBaseBuilt,
+        chronaBaseBuilt: chronaBaseBuilt,
         gameTime: gameTime,
         daysPassed: daysPassed,
         wormholeTimer: wormholeTimer
@@ -300,6 +380,8 @@ function takeDamage(playerId, amount) {
 
 function hasLineOfSightPoints(x1, y1, x2, y2, chunks, worldChanges) {
     const dist = Math.hypot(x2 - x1, y2 - y1);
+    // M5: cel w tym samym punkcie co strzelec — brak dzielenia przez zero.
+    if (dist === 0) return true;
     const steps = Math.ceil(dist / (TILE_SIZE / 2));
     for (let i = 0; i <= steps; i++) {
         const currentX = x1 + (x2 - x1) * (i / steps);
@@ -319,10 +401,12 @@ function hasLineOfSightPoints(x1, y1, x2, y2, chunks, worldChanges) {
 }
 
 function spawnUfoStructure(gridX, gridY, dim) {
+    // M9: nie nadpisuj kafelków zmienionych przez gracza (wpisy w
+    // worldChanges) — event UFO nie niszczy budowli gracza.
     for (let dx = -6; dx <= 6; dx++) {
         for (let dy = 2; dy >= -6; dy--) {
-            dimensions[dim].worldChanges[`${gridX + dx},${gridY + dy}`] = 0;
-            io.emit('blockUpdate', { x: gridX + dx, y: gridY + dy, type: 0, dimension: dim });
+            if (dimensions[dim].worldChanges[`${gridX + dx},${gridY + dy}`] !== undefined) continue;
+            setWorldTile(dim, gridX + dx, gridY + dy, 0);
         }
     }
 
@@ -336,21 +420,24 @@ function spawnUfoStructure(gridX, gridY, dim) {
     ];
 
     for (let b of blocks) {
-        dimensions[dim].worldChanges[`${gridX + b.dx},${gridY + b.dy}`] = b.t;
-        io.emit('blockUpdate', { x: gridX + b.dx, y: gridY + b.dy, type: b.t, dimension: dim });
+        // M9: jak wyżej — budowla gracza w miejscu bloku UFO zostaje.
+        if (dimensions[dim].worldChanges[`${gridX + b.dx},${gridY + b.dy}`] !== undefined) continue;
+        setWorldTile(dim, gridX + b.dx, gridY + b.dy, b.t);
     }
 }
 
-function spawnMarsBase(gridX, gridY, dim) {
+function spawnChronaBase(gridX, gridY, dim) {
+    // Baza na Chronie powstaje przy pierwszym przylocie, zanim ktokolwiek
+    // mógł tam coś zbudować — tu nie ma czego chronić przed nadpisaniem
+    // (M9 dotyczy spawnUfoStructure), ale zapis idzie przez setWorldTile
+    // (D7: flaga dirty).
     for (let dx = -2; dx <= 2; dx++) {
         for (let dy = 0; dy >= -3; dy--) {
             let type = (dy === 0 || dy === -3 || dx === -2 || dx === 2) ? 13 : 0;
-            dimensions[dim].worldChanges[`${gridX + dx},${gridY + dy}`] = type;
-            io.emit('blockUpdate', { x: gridX + dx, y: gridY + dy, type: type, dimension: dim });
+            setWorldTile(dim, gridX + dx, gridY + dy, type);
         }
     }
-    dimensions[dim].worldChanges[`${gridX},${gridY - 1}`] = 15;
-    io.emit('blockUpdate', { x: gridX, y: gridY - 1, type: 15, dimension: dim });
+    setWorldTile(dim, gridX, gridY - 1, 15);
 }
 
 function triggerUfoEvent() {
@@ -462,7 +549,14 @@ setInterval(() => {
 
     if (gameTime % 600 === 0) {
         saveAllPlayers(players);
-        saveWorldChanges(dimensions);
+        // D7: świat zapisywany tylko, gdy coś się zmieniło od ostatniego
+        // zapisu — bez tego JSON.stringify całego worldChanges co 10 s
+        // blokował pętlę gry nawet przy braku zmian.
+        if (worldDirty.earth || worldDirty.moon || worldDirty.chrona) {
+            saveWorldChanges(dimensions, () => {
+                worldDirty.earth = worldDirty.moon = worldDirty.chrona = false;
+            });
+        }
         saveEventMeta();
         slog('SYSTEM', `Autozapis: ${Object.keys(players).length} graczy online.`);
     }
@@ -501,8 +595,7 @@ setInterval(() => {
                     if (tVal === 3) {
                         let bottomTile = getTile(x, y + 1, dimensions[dim].chunks, dimensions[dim].worldChanges);
                         if (bottomTile === 0 || bottomTile === 12 || bottomTile === 19) {
-                            dimensions[dim].worldChanges[`${x},${y}`] = 0;
-                            io.emit('blockUpdate', { x: x, y: y, type: 0, dimension: dim });
+                            setWorldTile(dim, x, y, 0);
                             blockUpdates.push({x: x, y: y + 1, t: tVal, dim: dim});
                         }
                     }
@@ -517,8 +610,7 @@ setInterval(() => {
                         }
                         if (!hasWood) {
                             let bottomTile = getTile(x, y + 1, dimensions[dim].chunks, dimensions[dim].worldChanges);
-                            dimensions[dim].worldChanges[`${x},${y}`] = 0;
-                            io.emit('blockUpdate', { x: x, y: y, type: 0, dimension: dim });
+                            setWorldTile(dim, x, y, 0);
                             if (bottomTile === 0 || bottomTile === 12 || bottomTile === 19) {
                                 blockUpdates.push({x: x, y: y + 1, t: tVal, dim: dim});
                             }
@@ -528,10 +620,22 @@ setInterval(() => {
             }
         }
         
+        // D8: rozlewanie wody/lawy ograniczone budżetem nowych kafelków na
+        // przebieg (MAX_FLUID_SPREAD_PER_PASS) i odduplikowane po kluczu —
+        // bez tego każdy nowy kafelek to stały wpis w worldChanges, a woda
+        // i lawa rozlewały się bez końca. Rozlewanie i tak działa tylko
+        // w promieniu ±25 kratek od graczy (skan powyżej), więc budżet
+        // ogranicza tempo wzrostu świata, nie zasięg w pobliżu gracza.
+        const MAX_FLUID_SPREAD_PER_PASS = 40;
+        const seenSpread = new Set();
+        let spreadApplied = 0;
         blockUpdates.forEach(w => {
+            const spreadKey = `${w.x},${w.y},${w.dim}`;
+            if (seenSpread.has(spreadKey) || spreadApplied >= MAX_FLUID_SPREAD_PER_PASS) return;
+            seenSpread.add(spreadKey);
             if (getTile(w.x, w.y, dimensions[w.dim].chunks, dimensions[w.dim].worldChanges) === 0) {
-                dimensions[w.dim].worldChanges[`${w.x},${w.y}`] = w.t;
-                io.emit('blockUpdate', { x: w.x, y: w.y, type: w.t, dimension: w.dim });
+                setWorldTile(w.dim, w.x, w.y, w.t);
+                spreadApplied++;
             }
         });
         
@@ -595,7 +699,7 @@ setInterval(() => {
         }
     }
 
-    ['moon', 'mars'].forEach(dim => {
+    ['moon', 'chrona'].forEach(dim => {
         const dimPlayerIds = Object.keys(players).filter(id => players[id].dimension === dim);
         if (dimPlayerIds.length > 0 && Object.keys(mobs).filter(id => mobs[id].dimension === dim).length < 8) {
             if (Math.random() < 0.008) {
@@ -720,12 +824,15 @@ setInterval(() => {
             function isBlockSolid(t) { return !(t === 0 || t === 3 || t === 4 || t === 12 || t === 14 || t === 15 || t === 16 || t === 17 || t === 19 || t === 99); }
             if (m.velX !== 0 && m.grounded && (isBlockSolid(tileLower) || isBlockSolid(tileUpper))) {
                 if (m.type === 'zombie' || m.type === 'alien' || m.type === 'crawler') {
-                    if (tileLower === 3 || tileLower === 4 || tileLower === 10 || tileLower === 14 || tileUpper === 3 || tileUpper === 4 || tileUpper === 10 || tileUpper === 14) {
+                    // K6: moby mogą niszczyć TYLKO drewno (3), liście (4)
+                    // i deski (10). Drzwi UFO (14), portal (15) i metal UFO
+                    // (13) są dla nich niezniszczalne — zniszczenie drzwi
+                    // odcięłoby graczowi jedyną drogę powrotną z Księżyca.
+                    if (MOB_BREAKABLE.has(tileLower) || MOB_BREAKABLE.has(tileUpper)) {
                         if (Math.random() < 0.05) {
                             let tx = Math.floor(frontX / TILE_SIZE);
-                            let ty = (tileLower === 3 || tileLower === 4 || tileLower === 10 || tileLower === 14) ? Math.floor((m.y + m.height - 5) / TILE_SIZE) : Math.floor((m.y + m.height - TILE_SIZE - 5) / TILE_SIZE);
-                            dimensions[m.dimension].worldChanges[`${tx},${ty}`] = 0;
-                            io.emit('blockUpdate', { x: tx, y: ty, type: 0, dimension: m.dimension });
+                            let ty = MOB_BREAKABLE.has(tileLower) ? Math.floor((m.y + m.height - 5) / TILE_SIZE) : Math.floor((m.y + m.height - TILE_SIZE - 5) / TILE_SIZE);
+                            setWorldTile(m.dimension, tx, ty, 0);
                         }
                     }
                 }
@@ -744,23 +851,28 @@ setInterval(() => {
             if (p.flightTimer <= 0) {
                 p.isFlying = false;
                 const destDim = p.flightDestination || 'earth';
+                // Powrót z Chrony lotem: dylatacja czasu (przed zmianą wymiaru).
+                if (destDim !== 'chrona') applyChronaDilation(p, id);
                 p.dimension = destDim;
-                if (destDim === 'mars') p.visitedMars = true;
+                if (destDim === 'chrona') {
+                    p.visitedChrona = true;
+                    p.chronaEnteredAt = worldTimeTotal();
+                }
                 checkQuestDimension(p, id);
                 
                 const spawnGridX = 0;
                 let gridY = 40;
                 
-                if (destDim === 'moon' || destDim === 'mars') {
+                if (destDim === 'moon' || destDim === 'chrona') {
                     gridY = getSurfaceGridY(spawnGridX, destDim);
                     if (destDim === 'moon' && !moonUfoBuilt) {
                         moonUfoBuilt = true;
                         saveEventMeta();
                         spawnUfoStructure(spawnGridX, gridY, 'moon');
-                    } else if (destDim === 'mars' && !marsBaseBuilt) {
-                        marsBaseBuilt = true;
+                    } else if (destDim === 'chrona' && !chronaBaseBuilt) {
+                        chronaBaseBuilt = true;
                         saveEventMeta();
-                        spawnMarsBase(spawnGridX, gridY, 'mars');
+                        spawnChronaBase(spawnGridX, gridY, 'chrona');
                     }
                     p.x = spawnGridX * TILE_SIZE;
                     p.y = (gridY - 1) * TILE_SIZE;
@@ -782,13 +894,16 @@ setInterval(() => {
                 }
 
                 io.to(id).emit('dimensionChange', { dimension: destDim });
-                io.to(id).emit('initDimension', { 
-                    dimension: destDim, 
-                    chunks: dimensions[destDim].chunks, 
-                    worldChanges: dimensions[destDim].worldChanges 
+                // D7: tylko chunki w pobliżu lądowania (reszta dociągana przez newChunk).
+                io.to(id).emit('initDimension', {
+                    dimension: destDim,
+                    chunks: nearbyChunks(destDim, pChunkX),
+                    worldChanges: dimensions[destDim].worldChanges
                 });
                 
-                const txt = destDim === 'earth' ? 'Lądowanie zakończone. Witaj na Ziemi.' : 'Witaj w nowym wymiarze.';
+                const txt = destDim === 'earth' ? 'Lądowanie zakończone. Witaj na Ziemi.'
+                    : destDim === 'chrona' ? 'Lądowanie zakończone. Witaj na Chronie.'
+                    : 'Lądowanie zakończone. Witaj na Księżycu.';
                 io.to(id).emit('chatMessage', { id: 'SYSTEM', nick: 'STORY', text: txt });
             }
             continue;
@@ -884,7 +999,7 @@ function handleCommand(socket, msg) {
                     break;
                 }
                 const oldNick = players[socket.id].nick;
-                if (oldNick !== "Gracz") savePlayer(oldNick, players[socket.id].x, players[socket.id].y, players[socket.id].dimension, players[socket.id].inventory, { questIndex: players[socket.id].questIndex, questProgress: players[socket.id].questProgress, visitedMars: players[socket.id].visitedMars });
+                if (oldNick !== "Gracz") savePlayer(oldNick, players[socket.id].x, players[socket.id].y, players[socket.id].dimension, players[socket.id].inventory, { questIndex: players[socket.id].questIndex, questProgress: players[socket.id].questProgress, visitedChrona: players[socket.id].visitedChrona });
                 players[socket.id].nick = newNick;
                 slog('JOIN', `${oldNick} zmienił nick na ${newNick}.`);
                 io.emit('playerNickUpdate', { id: socket.id, nick: newNick });
@@ -930,7 +1045,7 @@ function handleCommand(socket, msg) {
                 isUfoEventTriggered = false;
                 ufoDoorUnlocked = false;
                 moonUfoBuilt = false;
-                marsBaseBuilt = false;
+                chronaBaseBuilt = false;
                 saveEventMeta();
                 io.emit('chatMessage', { id: 'SYSTEM', nick: 'INFO', text: 'Event UFO zresetowany.' });
             }
@@ -947,15 +1062,16 @@ io.on('connection', (socket) => {
         dimension: 'earth', 
         hp: 100, maxHp: 100, air: 100, maxAir: 100, jumps: 0,
         x: spawnGridX * TILE_SIZE, y: (gridY - 1) * TILE_SIZE, width: 20, height: 40, velX: 0, velY: 0, grounded: false, inWater: false,
-        nick: "Gracz", color: '#' + Math.floor(Math.random()*16777215).toString(16),
-        questIndex: 0, questProgress: 0, sawBloodMoon: false, visitedMars: false,
+        nick: "Gracz", color: '#' + Math.floor(Math.random()*16777215).toString(16).padStart(6, '0'), // M2: hex zawsze 6 znaków (dopisanie zer z lewej)
+        questIndex: 0, questProgress: 0, sawBloodMoon: false, visitedChrona: false, chronaEnteredAt: null,
         inputs: { left: false, right: false, jump: false },
         prevJump: false, regenCooldown: 0, characterClass: 'soldier', inventory: { 999: 1 }
     };
 
-    socket.emit('initWorld', { 
-        chunks: dimensions['earth'].chunks, 
-        worldChanges: dimensions['earth'].worldChanges, 
+    // D7: tylko chunki w pobliżu spawnu (reszta dociągana przez newChunk).
+    socket.emit('initWorld', {
+        chunks: nearbyChunks('earth', Math.floor(spawnGridX / CHUNK_SIZE)),
+        worldChanges: dimensions['earth'].worldChanges,
         dayDuration: DAY_DURATION,
         recipes: RECIPES
     });
@@ -1000,8 +1116,12 @@ io.on('connection', (socket) => {
                     p.questProgress = p.questIndex < QUESTS.length
                         ? Math.max(0, Math.min(row.quest_progress | 0, QUESTS[p.questIndex].target))
                         : 0;
-                    p.visitedMars = !!row.visited_mars;
+                    p.visitedChrona = !!row.visited_chrona;
                     p.sawBloodMoon = false;
+                    // Restart serwera, gdy gracz był na Chronie: moment wejścia
+                    // nie jest zapisywany w bazie, więc licz od teraz (czas
+                    // sprzed restartu nie jest doliczany — patrz applyChronaDilation).
+                    if (p.dimension === 'chrona') p.chronaEnteredAt = worldTimeTotal();
                     if (p.questIndex >= QUESTS.length) {
                         sendQuestUpdate(socket.id, p);
                     } else if (p.questIndex === 1 && isUfoEventTriggered && ufoDoorUnlocked) {
@@ -1012,9 +1132,10 @@ io.on('connection', (socket) => {
                         storyTo(socket.id, 'Wracasz do misji.');
                     }
                     socket.emit('dimensionChange', { dimension: players[socket.id].dimension });
-                    socket.emit('initDimension', { 
-                        dimension: players[socket.id].dimension, 
-                        chunks: dimensions[players[socket.id].dimension].chunks, 
+                    // D7: tylko chunki w pobliżu gracza (reszta dociągana przez newChunk).
+                    socket.emit('initDimension', {
+                        dimension: players[socket.id].dimension,
+                        chunks: nearbyChunks(players[socket.id].dimension, Math.floor(players[socket.id].x / (CHUNK_SIZE * TILE_SIZE))),
                         worldChanges: dimensions[players[socket.id].dimension].worldChanges,
                         recipes: RECIPES
                     });
@@ -1030,7 +1151,8 @@ io.on('connection', (socket) => {
                     players[socket.id].questIndex = 0;
                     players[socket.id].questProgress = 0;
                     players[socket.id].sawBloodMoon = false;
-                    players[socket.id].visitedMars = false;
+                    players[socket.id].visitedChrona = false;
+                    players[socket.id].chronaEnteredAt = null;
                     sendQuestUpdate(socket.id, players[socket.id]);
                     storyTo(socket.id, QUEST_TEXTS[0]);
                     socket.emit('inventoryUpdate', players[socket.id].inventory);
@@ -1074,7 +1196,7 @@ io.on('connection', (socket) => {
                 if (isWormholeActive) {
                     players[socket.id].isFlying = true;
                     players[socket.id].flightTimer = 180; 
-                    players[socket.id].flightDestination = dim === 'mars' ? 'moon' : 'mars';
+                    players[socket.id].flightDestination = dim === 'chrona' ? 'moon' : 'chrona';
                     slog('GAME', `${players[socket.id].nick} skacze przez portal (${dim} -> ${players[socket.id].flightDestination}).`);
                     socket.emit('chatMessage', { id: 'SYSTEM', nick: 'PORTAL', text: 'Zainicjowano skok przez tunel czasoprzestrzenny...' });
                 } else {
@@ -1224,8 +1346,7 @@ io.on('connection', (socket) => {
 
         checkQuestProgress(p, socket.id);
         socket.emit('inventoryUpdate', p.inventory);
-        dimensions[dim].worldChanges[`${x},${y}`] = type;
-        io.emit('blockUpdate', { x, y, type, dimension: dim });
+        setWorldTile(dim, x, y, type);
     });
 
     onSafe(socket, 'craft', (recipeId) => {
@@ -1263,7 +1384,7 @@ io.on('connection', (socket) => {
         if(players[socket.id]) {
             const p = players[socket.id];
             if (p.nick && p.nick !== "Gracz" && !p.isDead) {
-                savePlayer(p.nick, p.x, p.y, p.dimension, p.inventory, { questIndex: p.questIndex, questProgress: p.questProgress, visitedMars: p.visitedMars });
+                savePlayer(p.nick, p.x, p.y, p.dimension, p.inventory, { questIndex: p.questIndex, questProgress: p.questProgress, visitedChrona: p.visitedChrona });
             }
             io.emit('chatMessage', { id: 'SYSTEM', nick: 'INFO', text: `${p.nick} opuścił serwer.` });
             slog('JOIN', `${p.nick} opuścił serwer.`);

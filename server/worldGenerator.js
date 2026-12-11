@@ -9,7 +9,7 @@ function getTerrainHeight(worldX, dimension = 'earth') {
     if (dimension === 'moon') {
         return Math.floor(80 + Math.sin(worldX * 0.1) * 4 + Math.sin(worldX * 0.02) * 8);
     }
-    if (dimension === 'mars') {
+    if (dimension === 'chrona') {
         return Math.floor(70 + Math.sin(worldX * 0.05) * 15 + Math.sin(worldX * 0.1) * 5);
     }
     let h = 30 + Math.sin(worldX * 0.1) * 8 + Math.sin(worldX * 0.05) * 12 + 5;
@@ -66,7 +66,7 @@ function generateChunkData(chunkX, dimension = 'earth') {
     for (let y = 0; y < MAP_HEIGHT; y++) chunkData[y] = new Array(CHUNK_SIZE).fill(0);
 
     const isMoon = dimension === 'moon';
-    const isMars = dimension === 'mars';
+    const isChrona = dimension === 'chrona';
     const hasBase = isMoon && pseudoRandom(chunkX, 0) < 0.1;
 
     for (let x = 0; x < CHUNK_SIZE; x++) {
@@ -82,7 +82,7 @@ function generateChunkData(chunkX, dimension = 'earth') {
                 continue;
             }
             
-            if (isMars) {
+            if (isChrona) {
                 if (y < surfaceY) {
                     if (y >= 85) chunkData[y][x] = 19; else chunkData[y][x] = 0;
                 } else {
@@ -143,7 +143,7 @@ function generateChunkData(chunkX, dimension = 'earth') {
         chunkData[roomBottom - 2][centerX + 1] = 15;
     }
 
-    if (!isMoon && !isMars) {
+    if (!isMoon && !isChrona) {
         for (let x = 0; x < CHUNK_SIZE; x++) {
             const worldX = chunkX * CHUNK_SIZE + x;
             const surfaceY = getTerrainHeight(worldX, 'earth');
@@ -169,7 +169,7 @@ function generateChunkData(chunkX, dimension = 'earth') {
         }
     }
     
-    if (isMars) {
+    if (isChrona) {
         for (let x = 0; x < CHUNK_SIZE; x++) {
             const worldX = chunkX * CHUNK_SIZE + x;
             for (let y = 0; y < MAP_HEIGHT; y++) {
