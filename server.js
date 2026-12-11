@@ -81,8 +81,10 @@ function killEventAlien(m) {
 
 // --- FABUŁA (prequel do gry Unity "The Dark Side") ---
 // Łańcuch 7 liniowych questów, jeden aktywny naraz na gracza.
-// Postęp jest TYLKO w pamięci (p.questIndex / p.questProgress) — nie zapisuje
-// się w SQLite, więc po wyjściu z serwera fabuła zaczyna się od początku.
+// Postęp jest zapisywany w bazie SQLite (tabela players: quest_index,
+// quest_progress, visited_mars) — wracający gracz kontynuuje fabułę.
+// sawBloodMoon to flaga chwilowa (tylko w trakcie nocy Krwawego Księżyca)
+// i celowo nie jest zapisywana.
 const QUESTS = [
     { id: 'q1_signal',    act: 1, title: 'Sygnał',         description: 'Zbierz 3 diamenty',                        target: 3 },
     { id: 'q2_crash',     act: 2, title: 'Upadek',         description: 'Pokonaj 3 obcych z rozbitego UFO',         target: 3 },
@@ -122,6 +124,7 @@ function completeQuest(p, socketId) {
     if (qi >= QUESTS.length - 1) {
         p.questIndex = QUESTS.length;
         p.questProgress = 0;
+        saveQuestProgress(p);
         sendQuestUpdate(socketId, p);
         return;
     }
@@ -136,7 +139,14 @@ function completeQuest(p, socketId) {
         completeQuest(p, socketId);
         return;
     }
+    saveQuestProgress(p);
     sendQuestUpdate(socketId, p);
+}
+// Zapis postępu fabuły gracza do bazy od razu po zmianie questa — żeby
+// postęp nie przepadł przy crashu serwera przed autozapisem (co 600 ticków).
+function saveQuestProgress(p) {
+    if (!p || !p.nick || p.nick === "Gracz") return;
+    savePlayer(p.nick, p.x, p.y, p.dimension, p.inventory, { questIndex: p.questIndex, questProgress: p.questProgress, visitedMars: p.visitedMars });
 }
 // Postęp q1 (diamenty w ekwipunku). Wywoływane po wykopaniu bloku.
 function checkQuestProgress(p, socketId) {
@@ -181,23 +191,37 @@ let moonUfoBuilt = false;
 let marsBaseBuilt = false;
 let prevBloodMoon = false;
 
-// Jednorazowe eventy są zapisywane w bazie (wiersz 'meta' w world_data),
-// więc przetrwają restart serwera. Wczytanie przy starcie (async, jak loadWorldChanges).
+// Jednorazowe eventy i czas świata są zapisywane w bazie (wiersz 'meta'
+// w world_data), więc przetrwają restart serwera. Wczytanie przy starcie
+// (async, jak loadWorldChanges). metaLoaded chroni przed nadpisaniem bazy
+// wartościami startowymi, zanim meta się wczyta.
+let metaLoaded = false;
 loadMeta((meta) => {
     isUfoEventTriggered = meta.ufoEventTriggered;
     ufoDoorUnlocked = meta.ufoDoorUnlocked;
     moonUfoBuilt = meta.moonUfoBuilt;
     marsBaseBuilt = meta.marsBaseBuilt;
+    gameTime = meta.gameTime;
+    daysPassed = meta.daysPassed;
+    wormholeTimer = meta.wormholeTimer;
+    // Tunel jest aktywny w oknie 9000–10000 timera — odtwórz ten stan.
+    isWormholeActive = wormholeTimer >= 9000 && wormholeTimer < 10000;
+    metaLoaded = true;
     if (isUfoEventTriggered) slog('SYSTEM', 'Wczytano metę świata: event UFO już się odbył (jednorazowy).');
+    slog('SYSTEM', `Wczytano metę świata: dzień ${daysPassed}, gameTime ${gameTime}, wormholeTimer ${wormholeTimer}.`);
 });
 
-// Zapis aktualnych flag jednorazowych eventów do bazy.
+// Zapis aktualnych flag jednorazowych eventów i czasu świata do bazy.
 function saveEventMeta(callback) {
+    if (!metaLoaded) return;
     saveMeta({
         ufoEventTriggered: isUfoEventTriggered,
         ufoDoorUnlocked: ufoDoorUnlocked,
         moonUfoBuilt: moonUfoBuilt,
-        marsBaseBuilt: marsBaseBuilt
+        marsBaseBuilt: marsBaseBuilt,
+        gameTime: gameTime,
+        daysPassed: daysPassed,
+        wormholeTimer: wormholeTimer
     }, callback);
 }
 
@@ -860,7 +884,7 @@ function handleCommand(socket, msg) {
                     break;
                 }
                 const oldNick = players[socket.id].nick;
-                if (oldNick !== "Gracz") savePlayer(oldNick, players[socket.id].x, players[socket.id].y, players[socket.id].dimension, players[socket.id].inventory);
+                if (oldNick !== "Gracz") savePlayer(oldNick, players[socket.id].x, players[socket.id].y, players[socket.id].dimension, players[socket.id].inventory, { questIndex: players[socket.id].questIndex, questProgress: players[socket.id].questProgress, visitedMars: players[socket.id].visitedMars });
                 players[socket.id].nick = newNick;
                 slog('JOIN', `${oldNick} zmienił nick na ${newNick}.`);
                 io.emit('playerNickUpdate', { id: socket.id, nick: newNick });
@@ -948,13 +972,6 @@ io.on('connection', (socket) => {
                 return;
             }
             players[socket.id].nick = cleanNick;
-            // Fabuła startuje od q1 dla każdego gracza (postęp nie zapisuje się w bazie).
-            players[socket.id].questIndex = 0;
-            players[socket.id].questProgress = 0;
-            players[socket.id].sawBloodMoon = false;
-            players[socket.id].visitedMars = false;
-            sendQuestUpdate(socket.id, players[socket.id]);
-            storyTo(socket.id, QUEST_TEXTS[0]);
             const validClasses = ['soldier', 'scientist', 'engineer', 'scout'];
             players[socket.id].characterClass = validClasses.includes(data.characterClass) ? data.characterClass : 'soldier';
 
@@ -974,7 +991,26 @@ io.on('connection', (socket) => {
                         console.error('[setNick] uszkodzony ekwipunek gracza', cleanNick, '- reset do startowego');
                         players[socket.id].inventory = { 999: 1 };
                     }
-                    
+
+                    // Przywrócenie postępu fabuły z bazy (od 0.2.8). sawBloodMoon
+                    // to flaga chwilowa — zawsze false przy wejściu.
+                    const p = players[socket.id];
+                    const savedQi = Number.isInteger(row.quest_index) ? row.quest_index : 0;
+                    p.questIndex = Math.max(0, Math.min(savedQi, QUESTS.length));
+                    p.questProgress = p.questIndex < QUESTS.length
+                        ? Math.max(0, Math.min(row.quest_progress | 0, QUESTS[p.questIndex].target))
+                        : 0;
+                    p.visitedMars = !!row.visited_mars;
+                    p.sawBloodMoon = false;
+                    if (p.questIndex >= QUESTS.length) {
+                        sendQuestUpdate(socket.id, p);
+                    } else if (p.questIndex === 1 && isUfoEventTriggered && ufoDoorUnlocked) {
+                        // Wrócił na q2 po zakończonym evencie UFO — pomiń jak w completeQuest.
+                        completeQuest(p, socket.id);
+                    } else {
+                        sendQuestUpdate(socket.id, p);
+                        storyTo(socket.id, 'Wracasz do misji.');
+                    }
                     socket.emit('dimensionChange', { dimension: players[socket.id].dimension });
                     socket.emit('initDimension', { 
                         dimension: players[socket.id].dimension, 
@@ -990,6 +1026,13 @@ io.on('connection', (socket) => {
                     socket.broadcast.emit('chatMessage', { id: 'SYSTEM', nick: 'INFO', text: `${cleanNick} powrócił do gry!` });
                 } else {
                     players[socket.id].inventory = { 999: 1 };
+                    // Nowy gracz — fabuła startuje od q1.
+                    players[socket.id].questIndex = 0;
+                    players[socket.id].questProgress = 0;
+                    players[socket.id].sawBloodMoon = false;
+                    players[socket.id].visitedMars = false;
+                    sendQuestUpdate(socket.id, players[socket.id]);
+                    storyTo(socket.id, QUEST_TEXTS[0]);
                     socket.emit('inventoryUpdate', players[socket.id].inventory);
                     socket.emit('chatMessage', { id: 'SYSTEM', nick: 'STORY', text: storyText });
                     io.emit('chatMessage', { id: 'SYSTEM', nick: 'INFO', text: `${cleanNick} dołączył do serwera!` });
@@ -1220,7 +1263,7 @@ io.on('connection', (socket) => {
         if(players[socket.id]) {
             const p = players[socket.id];
             if (p.nick && p.nick !== "Gracz" && !p.isDead) {
-                savePlayer(p.nick, p.x, p.y, p.dimension, p.inventory);
+                savePlayer(p.nick, p.x, p.y, p.dimension, p.inventory, { questIndex: p.questIndex, questProgress: p.questProgress, visitedMars: p.visitedMars });
             }
             io.emit('chatMessage', { id: 'SYSTEM', nick: 'INFO', text: `${p.nick} opuścił serwer.` });
             slog('JOIN', `${p.nick} opuścił serwer.`);
