@@ -64,7 +64,84 @@ function killEventAlien(m) {
             io.emit('chatMessage', { id: 'SYSTEM', nick: 'STORY', text: 'Zabezpieczenia padły. Kliknij na drzwi (PPM), aby wejść.' });
             slog('EVENT', 'Drzwi UFO odblokowane (wszyscy obcy z eventu pokonani).');
         }
+        // Q2: odśwież postęp graczy, którzy są na tym queście.
+        // Uwaga: TYLKO w środku guarda isEventAlien — eventAliensAlive startuje
+        // od 0, więc zabicie zwykłego moba przed eventem nie może ukończyć q2.
+        for (let id in players) {
+            const p = players[id];
+            if (p.questIndex === 1) {
+                p.questProgress = Math.max(0, 3 - eventAliensAlive);
+                if (eventAliensAlive <= 0) completeQuest(p, id);
+                else sendQuestUpdate(id, p);
+            }
+        }
     }
+}
+
+// --- FABUŁA (prequel do gry Unity "The Dark Side") ---
+// Łańcuch 7 liniowych questów, jeden aktywny naraz na gracza.
+// Postęp jest TYLKO w pamięci (p.questIndex / p.questProgress) — nie zapisuje
+// się w SQLite, więc po wyjściu z serwera fabuła zaczyna się od początku.
+const QUESTS = [
+    { id: 'q1_signal',    act: 1, title: 'Sygnał',         description: 'Zbierz 3 diamenty',                        target: 3 },
+    { id: 'q2_crash',     act: 2, title: 'Upadek',         description: 'Pokonaj 3 obcych z rozbitego UFO',         target: 3 },
+    { id: 'q3_base',      act: 3, title: 'Baza',           description: 'Zbuduj wieżyczkę (tylko inżynier)',       target: 1 },
+    { id: 'q4_bloodmoon', act: 3, title: 'Krwawy Księżyc', description: 'Przetrwaj Krwawy Księżyc',                target: 1 },
+    { id: 'q5_moon',      act: 4, title: 'Księżyc',        description: 'Dotrzyj na Księżyc',                      target: 1 },
+    { id: 'q6_mars',      act: 5, title: 'Mars',           description: 'Dotrzyj na Marsa',                        target: 1 },
+    { id: 'q7_silence',   act: 6, title: 'Cisza',          description: 'Wróć na Ziemię',                          target: 1 },
+];
+// Teksty STORY: [0] = start q1, [i] = ukończenie q(i) i start q(i+1), [7] = koniec fabuły.
+const QUEST_TEXTS = [
+    'Czujniki wykryły dziwne minerały. Zbierz 3 diamenty i sprawdź, co to jest.',
+    'To nie są zwykłe minerały. Coś zbliża się z orbity...',
+    'Obcy pokonani, drzwi statku otwarte. Zbuduj bazę i wieżyczkę, zanim nadejdzie noc.',
+    'Baza gotowa. Czujniki pokazują, że tej nocy będzie inaczej...',
+    'Przeżyliście Krwawy Księżyc. Drzwi UFO prowadzą na Księżyc — lećcie.',
+    'Laboratorium obcych na Księżycu. Portal prowadzi dalej — na Marsa.',
+    'Mars. Obcy byli tu dużo wcześniej niż my. Wracajcie na Ziemię.',
+    'Wróciliście. Przełożeni przejęli wszystkie nagrania. Oficjalnie nic się nie wydarzyło.',
+];
+function storyTo(socketId, text) {
+    io.to(socketId).emit('chatMessage', { id: 'SYSTEM', nick: 'STORY', text: text });
+}
+function sendQuestUpdate(socketId, p) {
+    if (!p || p.questIndex >= QUESTS.length) {
+        io.to(socketId).emit('questUpdate', { id: null, act: 6, title: 'Fabuła ukończona.', description: '', progress: 0, target: 0, done: true });
+        return;
+    }
+    const q = QUESTS[p.questIndex];
+    io.to(socketId).emit('questUpdate', { id: q.id, act: q.act, title: q.title, description: q.description, progress: p.questProgress, target: q.target, done: false });
+}
+function completeQuest(p, socketId) {
+    const qi = p.questIndex;
+    if (qi < 0 || qi >= QUESTS.length) return;
+    storyTo(socketId, QUEST_TEXTS[qi + 1]);
+    slog('GAME', `${p.nick} ukończył quest ${QUESTS[qi].id}.`);
+    if (qi >= QUESTS.length - 1) {
+        p.questIndex = QUESTS.length;
+        p.questProgress = 0;
+        sendQuestUpdate(socketId, p);
+        return;
+    }
+    p.questIndex++;
+    p.questProgress = 0;
+    p.sawBloodMoon = false;
+    sendQuestUpdate(socketId, p);
+}
+// Postęp q1 (diamenty w ekwipunku). Wywoływane po wykopaniu bloku.
+function checkQuestProgress(p, socketId) {
+    if (p.questIndex === 0) {
+        p.questProgress = Math.min(3, (p.inventory && p.inventory[9]) || 0);
+        if (p.questProgress >= 3) completeQuest(p, socketId);
+        else sendQuestUpdate(socketId, p);
+    }
+}
+// Postęp q5/q6/q7 — wywoływane, gdy lot się kończy i wymiar się zmienia.
+function checkQuestDimension(p, socketId) {
+    if (p.questIndex === 4 && p.dimension === 'moon') completeQuest(p, socketId);
+    else if (p.questIndex === 5 && p.dimension === 'mars') completeQuest(p, socketId);
+    else if (p.questIndex === 6 && p.dimension === 'earth' && p.visitedMars) completeQuest(p, socketId);
 }
 
 let players = {};
@@ -160,6 +237,7 @@ function takeDamage(playerId, amount) {
     if (p.hp <= 0) {
         p.hp = 0;
         p.isDead = true;
+        p.sawBloodMoon = false; // śmierć w trakcie Krwawego Księżyca unieważnia przetrwanie (q4)
         io.emit('chatMessage', { id: 'SYSTEM', nick: 'INFO', text: `${p.nick} zginął.` });
         slog('GAME', `Śmierć gracza ${p.nick} (${p.dimension})`);
     }
@@ -310,6 +388,19 @@ setInterval(() => {
     const progress = gameTime / DAY_DURATION;
     const isNight = progress > 0.8 || progress < 0.2;
     let isBloodMoon = isNight && daysPassed > 0 && (daysPassed % 3 === 0);
+    // Q4: gracz na Ziemi, który żyje w trakcie Krwawego Księżyca, "widział" tę noc.
+    if (isBloodMoon) {
+        for (let id in players) {
+            const p = players[id];
+            if (!p.isDead && p.questIndex === 3 && p.dimension === 'earth') p.sawBloodMoon = true;
+        }
+    } else if (prevBloodMoon) {
+        // Noc Krwawego Księżyca właśnie się skończyła — kto przeżył, kończy q4.
+        for (let id in players) {
+            const p = players[id];
+            if (p.questIndex === 3 && p.sawBloodMoon && !p.isDead) completeQuest(p, id);
+        }
+    }
     if (isBloodMoon && !prevBloodMoon) slog('EVENT', `Krwawy Księżyc (dzień ${daysPassed}, więcej mobów).`);
     prevBloodMoon = isBloodMoon;
 
@@ -597,6 +688,8 @@ setInterval(() => {
                 p.isFlying = false;
                 const destDim = p.flightDestination || 'earth';
                 p.dimension = destDim;
+                if (destDim === 'mars') p.visitedMars = true;
+                checkQuestDimension(p, id);
                 
                 const spawnGridX = 0;
                 let gridY = 40;
@@ -785,6 +878,7 @@ io.on('connection', (socket) => {
         hp: 100, maxHp: 100, air: 100, maxAir: 100, jumps: 0,
         x: spawnGridX * TILE_SIZE, y: (gridY - 1) * TILE_SIZE, width: 20, height: 40, velX: 0, velY: 0, grounded: false, inWater: false,
         nick: "Gracz", color: '#' + Math.floor(Math.random()*16777215).toString(16),
+        questIndex: 0, questProgress: 0, sawBloodMoon: false, visitedMars: false,
         inputs: { left: false, right: false, jump: false },
         prevJump: false, regenCooldown: 0, characterClass: 'soldier', inventory: { 999: 1 }
     };
@@ -808,6 +902,13 @@ io.on('connection', (socket) => {
                 return;
             }
             players[socket.id].nick = cleanNick;
+            // Fabuła startuje od q1 dla każdego gracza (postęp nie zapisuje się w bazie).
+            players[socket.id].questIndex = 0;
+            players[socket.id].questProgress = 0;
+            players[socket.id].sawBloodMoon = false;
+            players[socket.id].visitedMars = false;
+            sendQuestUpdate(socket.id, players[socket.id]);
+            storyTo(socket.id, QUEST_TEXTS[0]);
             const validClasses = ['soldier', 'scientist', 'engineer', 'scout'];
             players[socket.id].characterClass = validClasses.includes(data.characterClass) ? data.characterClass : 'soldier';
 
@@ -1032,6 +1133,7 @@ io.on('connection', (socket) => {
             p.inventory[currentTile] = (p.inventory[currentTile] || 0) + 1;
         }
 
+        checkQuestProgress(p, socket.id);
         socket.emit('inventoryUpdate', p.inventory);
         dimensions[dim].worldChanges[`${x},${y}`] = type;
         io.emit('blockUpdate', { x, y, type, dimension: dim });
@@ -1063,6 +1165,8 @@ io.on('connection', (socket) => {
             p.inventory[recipe.id] = (p.inventory[recipe.id] || 0) + recipe.count;
             socket.emit('inventoryUpdate', p.inventory);
             socket.emit('chatMessage', { id: 'SYSTEM', nick: 'INFO', text: 'Skonstruowano przedmiot.' });
+            // Q3: zbudowanie wieżyczki (przepis 17).
+            if (recipe.id === 17 && p.questIndex === 2) completeQuest(p, socket.id);
         }
     });
 
