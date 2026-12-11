@@ -23,18 +23,21 @@ let isWormholeActive = false;
 
 let dimensions = {
     earth: { chunks: {}, worldChanges: {}, chunkQueue: new Set() },
-    moon: { chunks: {}, worldChanges: {}, chunkQueue: new Set() }
+    moon: { chunks: {}, worldChanges: {}, chunkQueue: new Set() },
+    mars: { chunks: {}, worldChanges: {}, chunkQueue: new Set() }
 };
 
 loadWorldChanges((data) => {
     if (data.earth) dimensions.earth.worldChanges = data.earth;
     if (data.moon) dimensions.moon.worldChanges = data.moon;
+    if (data.mars) dimensions.mars.worldChanges = data.mars;
 });
 
 let isUfoEventTriggered = false;
 let eventAliensAlive = 0;
 let ufoDoorUnlocked = false;
 let moonUfoBuilt = false;
+let marsBaseBuilt = false;
 
 function shutdownServer() {
     io.emit('chatMessage', { id: 'SERVER', nick: '[SERWER]', text: 'Zamykanie serwera...' });
@@ -76,7 +79,7 @@ function getSafeSpawnY(spawnX, entityWidth, dim = 'earth') {
     
     function isTileSolid(gx, gy) {
         const t = getTile(gx, gy, dimensions[dim].chunks, dimensions[dim].worldChanges);
-        return !(t === 0 || t === 3 || t === 4 || t === 12 || t === 15 || t === 16 || t === 99);
+        return !(t === 0 || t === 3 || t === 4 || t === 12 || t === 15 || t === 16 || t === 17 || t === 99);
     }
 
     while (gridY > 0 && (
@@ -105,29 +108,6 @@ function takeDamage(playerId, amount) {
     }
 }
 
-function hasLineOfSight(entity1, entity2, chunks, worldChanges) {
-    const x1 = entity1.x + entity1.width / 2;
-    const y1 = entity1.y + entity1.height / 2;
-    const x2 = entity2.x + entity2.width / 2;
-    const y2 = entity2.y + entity2.height / 2;
-    
-    const dist = Math.hypot(x2 - x1, y2 - y1);
-    const steps = Math.ceil(dist / (TILE_SIZE / 2));
-    
-    for (let i = 0; i <= steps; i++) {
-        const currentX = x1 + (x2 - x1) * (i / steps);
-        const currentY = y1 + (y2 - y1) * (i / steps);
-        const gridX = Math.floor(currentX / TILE_SIZE);
-        const gridY = Math.floor(currentY / TILE_SIZE);
-        const tile = getTile(gridX, gridY, chunks, worldChanges);
-        
-        if (tile !== 0 && tile !== 3 && tile !== 4 && tile !== 12 && tile !== 14 && tile !== 15 && tile !== 16 && tile !== 99) {
-            return false;
-        }
-    }
-    return true;
-}
-
 function hasLineOfSightPoints(x1, y1, x2, y2, chunks, worldChanges) {
     const dist = Math.hypot(x2 - x1, y2 - y1);
     const steps = Math.ceil(dist / (TILE_SIZE / 2));
@@ -141,7 +121,7 @@ function hasLineOfSightPoints(x1, y1, x2, y2, chunks, worldChanges) {
         if (gridX === Math.floor(x1 / TILE_SIZE) && gridY === Math.floor(y1 / TILE_SIZE)) continue;
         
         const tile = getTile(gridX, gridY, chunks, worldChanges);
-        if (tile !== 0 && tile !== 3 && tile !== 4 && tile !== 12 && tile !== 14 && tile !== 15 && tile !== 16 && tile !== 99) {
+        if (tile !== 0 && tile !== 3 && tile !== 4 && tile !== 12 && tile !== 14 && tile !== 15 && tile !== 16 && tile !== 17 && tile !== 99) {
             return false;
         }
     }
@@ -169,6 +149,18 @@ function spawnUfoStructure(gridX, gridY, dim) {
         dimensions[dim].worldChanges[`${gridX + b.dx},${gridY + b.dy}`] = b.t;
         io.emit('blockUpdate', { x: gridX + b.dx, y: gridY + b.dy, type: b.t, dimension: dim });
     }
+}
+
+function spawnMarsBase(gridX, gridY, dim) {
+    for (let dx = -2; dx <= 2; dx++) {
+        for (let dy = 0; dy >= -3; dy--) {
+            let type = (dy === 0 || dy === -3 || dx === -2 || dx === 2) ? 13 : 0;
+            dimensions[dim].worldChanges[`${gridX + dx},${gridY + dy}`] = type;
+            io.emit('blockUpdate', { x: gridX + dx, y: gridY + dy, type: type, dimension: dim });
+        }
+    }
+    dimensions[dim].worldChanges[`${gridX},${gridY - 1}`] = 15;
+    io.emit('blockUpdate', { x: gridX, y: gridY - 1, type: 15, dimension: dim });
 }
 
 function triggerUfoEvent() {
@@ -256,6 +248,7 @@ setInterval(() => {
 
     const progress = gameTime / DAY_DURATION;
     const isNight = progress > 0.8 || progress < 0.2;
+    let isBloodMoon = isNight && daysPassed > 0 && (daysPassed % 3 === 0);
 
     if (gameTime % 600 === 0) {
         saveAllPlayers(players);
@@ -263,46 +256,104 @@ setInterval(() => {
     }
 
     if (gameTime % 15 === 0) {
-        let liquidUpdates = [];
+        let blockUpdates = [];
+        let turrets = [];
+        
         for (let pid in players) {
             let p = players[pid];
             if (p.isDead) continue;
             let dim = p.dimension;
             let px = Math.floor(p.x / TILE_SIZE);
             let py = Math.floor(p.y / TILE_SIZE);
+            
             for (let x = px - 25; x <= px + 25; x++) {
                 for (let y = py + 20; y >= py - 20; y--) {
-                    if (getTile(x, y, dimensions[dim].chunks, dimensions[dim].worldChanges) === 12) {
-                        let bottom = getTile(x, y + 1, dimensions[dim].chunks, dimensions[dim].worldChanges);
-                        if (bottom === 0) {
-                            liquidUpdates.push({x: x, y: y + 1, dim: dim});
-                        } else if (bottom !== 12 && bottom !== 14 && bottom !== 15 && bottom !== 16 && bottom !== 99) {
-                            let left = getTile(x - 1, y, dimensions[dim].chunks, dimensions[dim].worldChanges);
-                            let right = getTile(x + 1, y, dimensions[dim].chunks, dimensions[dim].worldChanges);
-                            if (left === 0) liquidUpdates.push({x: x - 1, y: y, dim: dim});
-                            if (right === 0) liquidUpdates.push({x: x + 1, y: y, dim: dim});
+                    let tVal = getTile(x, y, dimensions[dim].chunks, dimensions[dim].worldChanges);
+                    
+                    if (tVal === 17) {
+                        turrets.push({x: x * TILE_SIZE, y: y * TILE_SIZE, dim: dim});
+                    }
+                    
+                    if (tVal === 12 || tVal === 19) {
+                        let bottomTile = getTile(x, y + 1, dimensions[dim].chunks, dimensions[dim].worldChanges);
+                        if (bottomTile === 0) {
+                            blockUpdates.push({x: x, y: y + 1, t: tVal, dim: dim});
+                        } else if (bottomTile !== 12 && bottomTile !== 19 && bottomTile !== 14 && bottomTile !== 15 && bottomTile !== 16 && bottomTile !== 17 && bottomTile !== 99) {
+                            let leftTile = getTile(x - 1, y, dimensions[dim].chunks, dimensions[dim].worldChanges);
+                            let rightTile = getTile(x + 1, y, dimensions[dim].chunks, dimensions[dim].worldChanges);
+                            if (leftTile === 0) blockUpdates.push({x: x - 1, y: y, t: tVal, dim: dim});
+                            if (rightTile === 0) blockUpdates.push({x: x + 1, y: y, t: tVal, dim: dim});
+                        }
+                    }
+                    
+                    if (tVal === 3) {
+                        let bottomTile = getTile(x, y + 1, dimensions[dim].chunks, dimensions[dim].worldChanges);
+                        if (bottomTile === 0 || bottomTile === 12 || bottomTile === 19) {
+                            dimensions[dim].worldChanges[`${x},${y}`] = 0;
+                            io.emit('blockUpdate', { x: x, y: y, type: 0, dimension: dim });
+                            blockUpdates.push({x: x, y: y + 1, t: tVal, dim: dim});
+                        }
+                    }
+                    if (tVal === 4) {
+                        let hasWood = false;
+                        for (let dx = -2; dx <= 2; dx++) {
+                            for (let dy = -2; dy <= 2; dy++) {
+                                if (getTile(x + dx, y + dy, dimensions[dim].chunks, dimensions[dim].worldChanges) === 3) {
+                                    hasWood = true;
+                                }
+                            }
+                        }
+                        if (!hasWood) {
+                            let bottomTile = getTile(x, y + 1, dimensions[dim].chunks, dimensions[dim].worldChanges);
+                            dimensions[dim].worldChanges[`${x},${y}`] = 0;
+                            io.emit('blockUpdate', { x: x, y: y, type: 0, dimension: dim });
+                            if (bottomTile === 0 || bottomTile === 12 || bottomTile === 19) {
+                                blockUpdates.push({x: x, y: y + 1, t: tVal, dim: dim});
+                            }
                         }
                     }
                 }
             }
         }
-        liquidUpdates.forEach(w => {
+        
+        blockUpdates.forEach(w => {
             if (getTile(w.x, w.y, dimensions[w.dim].chunks, dimensions[w.dim].worldChanges) === 0) {
-                dimensions[w.dim].worldChanges[`${w.x},${w.y}`] = 12;
-                io.emit('blockUpdate', { x: w.x, y: w.y, type: 12, dimension: w.dim });
+                dimensions[w.dim].worldChanges[`${w.x},${w.y}`] = w.t;
+                io.emit('blockUpdate', { x: w.x, y: w.y, type: w.t, dimension: w.dim });
+            }
+        });
+        
+        turrets.forEach(t => {
+            let closestMob = null;
+            let minDist = 300;
+            for (let mid in mobs) {
+                let m = mobs[mid];
+                if (m.dimension !== t.dim) continue;
+                let d = Math.hypot((m.x + m.width/2) - (t.x + 16), (m.y + m.height/2) - (t.y + 16));
+                if (d < minDist && hasLineOfSightPoints(t.x + 16, t.y + 16, m.x + m.width/2, m.y + m.height/2, dimensions[t.dim].chunks, dimensions[t.dim].worldChanges)) { 
+                    minDist = d; closestMob = m; 
+                }
+            }
+            if (closestMob) {
+                closestMob.hp -= 15;
+                io.emit('playerShoot', { x1: t.x + 16, y1: t.y + 16, x2: closestMob.x + closestMob.width/2, y2: closestMob.y + closestMob.height/2, dimension: t.dim, color: '#FFFF00' });
+                io.emit('damageText', { x: closestMob.x + closestMob.width/2, y: closestMob.y - 10, dmg: 15, dimension: t.dim });
+                if (closestMob.hp <= 0) delete mobs[closestMob.id];
             }
         });
     }
 
     const earthPlayerIds = Object.keys(players).filter(id => players[id].dimension === 'earth');
-    const moonPlayerIds = Object.keys(players).filter(id => players[id].dimension === 'moon');
 
     if (isNight && !isUfoEventTriggered && daysPassed >= 1 && earthPlayerIds.length > 0) {
         triggerUfoEvent();
     }
 
-    if (earthPlayerIds.length > 0 && Object.keys(mobs).filter(id => mobs[id].dimension === 'earth').length < 12) {
-        if (Math.random() < 0.015) {
+    let earthSpawnRate = isBloodMoon ? 0.06 : 0.015;
+    let earthMaxMobs = isBloodMoon ? 24 : 12;
+
+    if (earthPlayerIds.length > 0 && Object.keys(mobs).filter(id => mobs[id].dimension === 'earth').length < earthMaxMobs) {
+        if (Math.random() < earthSpawnRate) {
             const p = players[earthPlayerIds[Math.floor(Math.random() * earthPlayerIds.length)]];
             const chunkX = Math.floor(p.x / (CHUNK_SIZE * TILE_SIZE));
 
@@ -332,47 +383,50 @@ setInterval(() => {
         }
     }
 
-    if (moonPlayerIds.length > 0 && Object.keys(mobs).filter(id => mobs[id].dimension === 'moon').length < 8) {
-        if (Math.random() < 0.008) {
-            const p = players[moonPlayerIds[Math.floor(Math.random() * moonPlayerIds.length)]];
-            const chunkX = Math.floor(p.x / (CHUNK_SIZE * TILE_SIZE));
+    ['moon', 'mars'].forEach(dim => {
+        const dimPlayerIds = Object.keys(players).filter(id => players[id].dimension === dim);
+        if (dimPlayerIds.length > 0 && Object.keys(mobs).filter(id => mobs[id].dimension === dim).length < 8) {
+            if (Math.random() < 0.008) {
+                const p = players[dimPlayerIds[Math.floor(Math.random() * dimPlayerIds.length)]];
+                const chunkX = Math.floor(p.x / (CHUNK_SIZE * TILE_SIZE));
 
-            if (dimensions['moon'].chunks[chunkX]) {
-                const id = mobIdCounter++;
-                let type = Math.random() < 0.5 ? 'alien' : 'crawler';
-                
-                const spawnDirection = Math.random() < 0.5 ? -1 : 1;
-                const spawnDistance = 200 + Math.random() * 400;
-                const spawnX = p.x + (spawnDirection * spawnDistance);
-                const gridX = Math.floor(spawnX / TILE_SIZE);
-                
-                let spawnY = -1;
-                const surfaceY = getSurfaceGridY(gridX, 'moon');
-                
-                if (Math.random() < 0.6) {
-                    for (let y = surfaceY + 2; y < MAP_HEIGHT - 2; y++) {
-                        const t1 = getTile(gridX, y, dimensions['moon'].chunks, dimensions['moon'].worldChanges);
-                        const t2 = getTile(gridX, y + 1, dimensions['moon'].chunks, dimensions['moon'].worldChanges);
-                        if (t1 === 0 && t2 !== 0 && t2 !== 99) {
-                            spawnY = (y * TILE_SIZE) - MOBS_CONFIG[type].height;
-                            break;
+                if (dimensions[dim].chunks[chunkX]) {
+                    const id = mobIdCounter++;
+                    let type = Math.random() < 0.5 ? 'alien' : 'crawler';
+                    
+                    const spawnDirection = Math.random() < 0.5 ? -1 : 1;
+                    const spawnDistance = 200 + Math.random() * 400;
+                    const spawnX = p.x + (spawnDirection * spawnDistance);
+                    const gridX = Math.floor(spawnX / TILE_SIZE);
+                    
+                    let spawnY = -1;
+                    const surfaceY = getSurfaceGridY(gridX, dim);
+                    
+                    if (Math.random() < 0.6) {
+                        for (let y = surfaceY + 2; y < MAP_HEIGHT - 2; y++) {
+                            const t1 = getTile(gridX, y, dimensions[dim].chunks, dimensions[dim].worldChanges);
+                            const t2 = getTile(gridX, y + 1, dimensions[dim].chunks, dimensions[dim].worldChanges);
+                            if (t1 === 0 && t2 !== 0 && t2 !== 99) {
+                                spawnY = (y * TILE_SIZE) - MOBS_CONFIG[type].height;
+                                break;
+                            }
                         }
                     }
-                }
 
-                if (spawnY === -1) {
-                    spawnY = (surfaceY * TILE_SIZE) - MOBS_CONFIG[type].height;
+                    if (spawnY === -1) {
+                        spawnY = (surfaceY * TILE_SIZE) - MOBS_CONFIG[type].height;
+                    }
+                    
+                    mobs[id] = { 
+                        id: id, type: type, dimension: dim, x: spawnX, y: spawnY, 
+                        width: MOBS_CONFIG[type].width, height: MOBS_CONFIG[type].height, 
+                        velX: 0, velY: 0, grounded: false, inWater: false, facingRight: true, timer: 0,
+                        hp: MOBS_CONFIG[type].maxHp, maxHp: MOBS_CONFIG[type].maxHp
+                    };
                 }
-                
-                mobs[id] = { 
-                    id: id, type: type, dimension: 'moon', x: spawnX, y: spawnY, 
-                    width: MOBS_CONFIG[type].width, height: MOBS_CONFIG[type].height, 
-                    velX: 0, velY: 0, grounded: false, inWater: false, facingRight: true, timer: 0,
-                    hp: MOBS_CONFIG[type].maxHp, maxHp: MOBS_CONFIG[type].maxHp
-                };
             }
         }
-    }
+    });
 
     for (let id in mobs) {
         let m = mobs[id];
@@ -413,12 +467,7 @@ setInterval(() => {
                     m.facingRight = true;
                 }
 
-                let canSeePlayer = false;
-                if ((m.type === 'alien' || m.type === 'crawler') && minDistance < 350) {
-                    canSeePlayer = hasLineOfSight(m, closestPlayer, dimensions[m.dimension].chunks, dimensions[m.dimension].worldChanges);
-                }
-
-                if ((m.type === 'alien' || m.type === 'crawler') && minDistance < 350 && minDistance > 50 && m.timer <= 0 && canSeePlayer) {
+                if ((m.type === 'alien' || m.type === 'crawler') && minDistance < 350 && minDistance > 50 && m.timer <= 0 && hasLineOfSightPoints(m.x + m.width/2, m.y + m.height/2, closestPlayer.x + closestPlayer.width/2, closestPlayer.y + closestPlayer.height/2, dimensions[m.dimension].chunks, dimensions[m.dimension].worldChanges)) {
                     m.velX = 0;
                     io.emit('playerShoot', { x1: m.x + m.width/2, y1: m.y + 10, x2: closestPlayer.x + closestPlayer.width/2, y2: closestPlayer.y + closestPlayer.height/2, dimension: m.dimension, color: '#00FF00' });
                     takeDamage(closestPlayer.id, config.damage);
@@ -452,14 +501,28 @@ setInterval(() => {
         if (m.inWater) {
             m.velY = -2;
         } else {
-            const frontX = m.velX > 0 ? m.x + m.width + 5 : m.x - 5;
+            const frontX = m.velX > 0 ? m.x + m.width + 2 : m.x - 2;
             const tileLower = getTile(Math.floor(frontX / TILE_SIZE), Math.floor((m.y + m.height - 5) / TILE_SIZE), dimensions[m.dimension].chunks, dimensions[m.dimension].worldChanges);
             const tileUpper = getTile(Math.floor(frontX / TILE_SIZE), Math.floor((m.y + m.height - TILE_SIZE - 5) / TILE_SIZE), dimensions[m.dimension].chunks, dimensions[m.dimension].worldChanges);
             
-            function isBlockSolid(t) { return !(t === 0 || t === 3 || t === 4 || t === 12 || t === 14 || t === 15 || t === 16 || t === 99); }
+            function isBlockSolid(t) { return !(t === 0 || t === 3 || t === 4 || t === 12 || t === 14 || t === 15 || t === 16 || t === 17 || t === 19 || t === 99); }
             if (m.velX !== 0 && m.grounded && (isBlockSolid(tileLower) || isBlockSolid(tileUpper))) {
+                if (m.type === 'zombie' || m.type === 'alien' || m.type === 'crawler') {
+                    if (tileLower === 3 || tileLower === 4 || tileLower === 10 || tileLower === 14 || tileUpper === 3 || tileUpper === 4 || tileUpper === 10 || tileUpper === 14) {
+                        if (Math.random() < 0.05) {
+                            let tx = Math.floor(frontX / TILE_SIZE);
+                            let ty = (tileLower === 3 || tileLower === 4 || tileLower === 10 || tileLower === 14) ? Math.floor((m.y + m.height - 5) / TILE_SIZE) : Math.floor((m.y + m.height - TILE_SIZE - 5) / TILE_SIZE);
+                            dimensions[m.dimension].worldChanges[`${tx},${ty}`] = 0;
+                            io.emit('blockUpdate', { x: tx, y: ty, type: 0, dimension: m.dimension });
+                        }
+                    }
+                }
                 m.velY = config.jumpForce;
             }
+        }
+
+        if (!m.grounded) {
+            if (m.dimension === 'mars') m.velY += 0.3;
         }
 
         applyPhysics(m, dimensions);
@@ -475,20 +538,24 @@ setInterval(() => {
                 const destDim = p.flightDestination || 'earth';
                 p.dimension = destDim;
                 
-                if (destDim === 'moon') {
-                    const spawnGridX = 0;
-                    const gridY = getSurfaceGridY(spawnGridX, 'moon');
-
-                    if (!moonUfoBuilt) {
+                const spawnGridX = 0;
+                let gridY = 40;
+                
+                if (destDim === 'moon' || destDim === 'mars') {
+                    gridY = getSurfaceGridY(spawnGridX, destDim);
+                    if (destDim === 'moon' && !moonUfoBuilt) {
                         moonUfoBuilt = true;
                         spawnUfoStructure(spawnGridX, gridY, 'moon');
+                    } else if (destDim === 'mars' && !marsBaseBuilt) {
+                        marsBaseBuilt = true;
+                        spawnMarsBase(spawnGridX, gridY, 'mars');
                     }
                     p.x = spawnGridX * TILE_SIZE;
                     p.y = (gridY - 1) * TILE_SIZE;
                 } else {
-                    const spawnGridX = Math.floor((Math.random() - 0.5) * 40);
-                    const gridY = getSurfaceGridY(spawnGridX, 'earth');
-                    p.x = spawnGridX * TILE_SIZE;
+                    const rndGridX = Math.floor((Math.random() - 0.5) * 40);
+                    gridY = getSurfaceGridY(rndGridX, 'earth');
+                    p.x = rndGridX * TILE_SIZE;
                     p.y = (gridY - 1) * TILE_SIZE;
                 }
 
@@ -509,17 +576,25 @@ setInterval(() => {
                     worldChanges: dimensions[destDim].worldChanges 
                 });
                 
-                const txt = destDim === 'moon' ? 'Lot udany. Witaj na powierzchni Księżyca.' : 'Lądowanie zakończone. Witaj na Ziemi.';
+                const txt = destDim === 'earth' ? 'Lądowanie zakończone. Witaj na Ziemi.' : 'Witaj w nowym wymiarze.';
                 io.to(id).emit('chatMessage', { id: 'SYSTEM', nick: 'STORY', text: txt });
             }
             continue;
         }
 
-        const speed = p.inWater ? 2.5 : 5;
+        const speed = p.inWater ? 2.5 : (p.characterClass === 'scout' ? 7 : 5);
         p.velX = 0;
 
         if (!p.isDead) {
-            if (p.inWater) {
+            let centerGridX = Math.floor((p.x + p.width/2)/TILE_SIZE);
+            let centerGridY = Math.floor((p.y + p.height/2)/TILE_SIZE);
+            let centerTile = getTile(centerGridX, centerGridY, dimensions[p.dimension].chunks, dimensions[p.dimension].worldChanges);
+            
+            if (centerTile === 19 && gameTime % 15 === 0) {
+                takeDamage(id, 20);
+            }
+
+            if (p.inWater && centerTile !== 19) {
                 p.air -= 0.2;
                 if (p.air <= 0) {
                     p.air = 0;
@@ -532,8 +607,12 @@ setInterval(() => {
 
             if (p.regenCooldown > 0) {
                 p.regenCooldown--;
-            } else if (p.hp < p.maxHp && gameTime % 30 === 0 && p.air > 0) {
-                p.hp += 1;
+            } else {
+                let limit = p.characterClass === 'soldier' ? 15 : 30;
+                if (p.hp < p.maxHp && gameTime % limit === 0 && p.air > 0) {
+                    p.hp += (p.characterClass === 'soldier' ? 2 : 1);
+                    if(p.hp > p.maxHp) p.hp = p.maxHp;
+                }
             }
 
             if (p.inputs.left) p.velX = -speed;
@@ -543,14 +622,22 @@ setInterval(() => {
                 if (p.grounded) {
                     p.velY = -11;
                     p.grounded = false;
-                }
-                else if (p.inWater) {
+                    p.jumps = 1;
+                } else if (p.characterClass === 'scout' && p.jumps < 2 && p.velY > -2 && !p.prevJump) {
+                    p.velY = -10;
+                    p.jumps = 2;
+                } else if (p.inWater && centerTile !== 19) {
                     if (!p.prevJump) p.velY = -6.5;
                     else if (p.velY > -2.5) p.velY -= 0.5;
                 }
             }
+            if (p.grounded) p.jumps = 0;
         }
         p.prevJump = p.inputs.jump;
+
+        if (!p.grounded) {
+            if (p.dimension === 'mars') p.velY += 0.3;
+        }
 
         applyPhysics(p, dimensions, takeDamage);
 
@@ -564,7 +651,8 @@ setInterval(() => {
 }, 1000 / 60);
 
 setInterval(() => {
-    io.emit('gameState', { players, mobs, time: gameTime, wormhole: isWormholeActive });
+    let isBloodMoon = isWormholeActive ? false : (daysPassed > 0 && daysPassed % 3 === 0 && (gameTime / DAY_DURATION > 0.8 || gameTime / DAY_DURATION < 0.2));
+    io.emit('gameState', { players, mobs, time: gameTime, wormhole: isWormholeActive, bloodMoon: isBloodMoon });
 }, 1000 / 20);
 
 function handleCommand(socket, msg) {
@@ -601,41 +689,6 @@ function handleCommand(socket, msg) {
             ufoDoorUnlocked = true;
             io.emit('chatMessage', { id: 'SYSTEM', nick: 'INFO', text: 'Zamek statku UFO został zresetowany mechanicznie.' });
             break;
-        case 'moon':
-            if(players[socket.id]) {
-                players[socket.id].dimension = 'moon';
-                const gridY = getSurfaceGridY(0, 'moon');
-                if (!moonUfoBuilt) {
-                    moonUfoBuilt = true;
-                    spawnUfoStructure(0, gridY, 'moon');
-                }
-                players[socket.id].x = 0;
-                players[socket.id].y = (gridY - 1) * TILE_SIZE;
-                socket.emit('dimensionChange', { dimension: 'moon' });
-                socket.emit('initDimension', { 
-                    dimension: 'moon', 
-                    chunks: dimensions['moon'].chunks, 
-                    worldChanges: dimensions['moon'].worldChanges 
-                });
-                socket.emit('chatMessage', { id: 'SYSTEM', nick: 'INFO', text: 'Teleportacja zakończona.' });
-            }
-            break;
-        case 'earth':
-            if(players[socket.id]) {
-                players[socket.id].dimension = 'earth';
-                const spawnGridX = Math.floor((Math.random() - 0.5) * 40);
-                const gridY = getSurfaceGridY(spawnGridX, 'earth');
-                players[socket.id].x = spawnGridX * TILE_SIZE;
-                players[socket.id].y = (gridY - 1) * TILE_SIZE;
-                socket.emit('dimensionChange', { dimension: 'earth' });
-                socket.emit('initDimension', { 
-                    dimension: 'earth', 
-                    chunks: dimensions['earth'].chunks, 
-                    worldChanges: dimensions['earth'].worldChanges 
-                });
-                socket.emit('chatMessage', { id: 'SYSTEM', nick: 'INFO', text: 'Ewakuacja. Powrót na Ziemię udany.' });
-            }
-            break;
     }
 }
 
@@ -646,7 +699,7 @@ io.on('connection', (socket) => {
     players[socket.id] = {
         id: socket.id, isPlayer: true, isDead: false, isFlying: false, flightTimer: 0, flightDestination: 'earth',
         dimension: 'earth', 
-        hp: 100, maxHp: 100, air: 100, maxAir: 100,
+        hp: 100, maxHp: 100, air: 100, maxAir: 100, jumps: 0,
         x: spawnGridX * TILE_SIZE, y: (gridY - 1) * TILE_SIZE, width: 20, height: 40, velX: 0, velY: 0, grounded: false, inWater: false,
         nick: "Gracz", color: '#' + Math.floor(Math.random()*16777215).toString(16),
         inputs: { left: false, right: false, jump: false },
@@ -721,9 +774,12 @@ io.on('connection', (socket) => {
                     players[socket.id].flightDestination = 'earth';
                     socket.emit('chatMessage', { id: 'SYSTEM', nick: 'STORY', text: 'Inicjalizacja powrotu...' });
                 }
-            } else if (tile === 15) {
+            } else if (tile === 15 && !players[socket.id].isFlying) {
                 if (isWormholeActive) {
-                    socket.emit('chatMessage', { id: 'SYSTEM', nick: 'PORTAL', text: 'Portal jest połączony z tunelem czasoprzestrzennym! Wymiary docelowe nie są jeszcze znane.' });
+                    players[socket.id].isFlying = true;
+                    players[socket.id].flightTimer = 180; 
+                    players[socket.id].flightDestination = dim === 'mars' ? 'moon' : 'mars';
+                    socket.emit('chatMessage', { id: 'SYSTEM', nick: 'PORTAL', text: 'Zainicjowano skok przez tunel czasoprzestrzenny...' });
                 } else {
                     socket.emit('chatMessage', { id: 'SYSTEM', nick: 'PORTAL', text: 'Brak zasilania. Tunel czasoprzestrzenny jest obecnie poza zasięgiem.' });
                 }
@@ -732,9 +788,7 @@ io.on('connection', (socket) => {
                     const progress = gameTime / DAY_DURATION;
                     const isNight = progress > 0.8 || progress < 0.2;
                     if (isNight) {
-                        if (progress > 0.8) {
-                            daysPassed++;
-                        }
+                        if (progress > 0.8) daysPassed++;
                         gameTime = Math.floor(DAY_DURATION * 0.2);
                         io.emit('chatMessage', { id: 'SYSTEM', nick: 'INFO', text: 'Noc została pominięta.' });
                     } else {
@@ -769,12 +823,13 @@ io.on('connection', (socket) => {
             p.hp = p.maxHp; p.air = p.maxAir;
             p.isDead = false; p.isFlying = false; p.flightTimer = 0;
             p.regenCooldown = 0; p.inputs = { left: false, right: false, jump: false };
-            p.prevJump = false; p.dimension = 'earth'; 
+            p.prevJump = false; p.jumps = 0;
             
-            socket.emit('dimensionChange', { dimension: 'earth' });
+            const currentDim = p.dimension;
+            socket.emit('dimensionChange', { dimension: currentDim });
             
             const spawnGridX = Math.floor((Math.random() - 0.5) * 40);
-            const gridY = getSurfaceGridY(spawnGridX, 'earth');
+            const gridY = getSurfaceGridY(spawnGridX, currentDim);
             p.x = spawnGridX * TILE_SIZE; 
             p.y = (gridY - 1) * TILE_SIZE;
             p.velY = 0; p.velX = 0; p.highestY = undefined;
@@ -838,9 +893,9 @@ io.on('connection', (socket) => {
 
         if (type !== 0) {
             if (!p.inventory[type] || p.inventory[type] <= 0) return;
-            const isReplaceable = (currentTile === 0 || currentTile === 4 || currentTile === 12);
+            const isReplaceable = (currentTile === 0 || currentTile === 4 || currentTile === 12 || currentTile === 19);
             if (!isReplaceable) return;
-            function isSupport(t) { return t !== 0 && t !== 12 && t !== 4 && t !== 99 && t !== 14 && t !== 15 && t !== 16; }
+            function isSupport(t) { return t !== 0 && t !== 12 && t !== 4 && t !== 19 && t !== 99 && t !== 14 && t !== 15 && t !== 16 && t !== 17; }
             const tTop = getTile(x, y - 1, dimensions[dim].chunks, dimensions[dim].worldChanges);
             const tBot = getTile(x, y + 1, dimensions[dim].chunks, dimensions[dim].worldChanges);
             const tLeft = getTile(x - 1, y, dimensions[dim].chunks, dimensions[dim].worldChanges);
@@ -849,7 +904,7 @@ io.on('connection', (socket) => {
             
             p.inventory[type]--;
         } else { 
-            if (currentTile === 0 || currentTile === 12 || currentTile === 14 || currentTile === 15) return;
+            if (currentTile === 0 || currentTile === 12 || currentTile === 14 || currentTile === 15 || currentTile === 19) return;
             p.inventory[currentTile] = (p.inventory[currentTile] || 0) + 1;
         }
 
@@ -861,6 +916,10 @@ io.on('connection', (socket) => {
     socket.on('craft', (recipeId) => {
         const p = players[socket.id];
         if (!p || p.isDead || p.isFlying) return;
+        if (recipeId === 17 && p.characterClass !== 'engineer') {
+            socket.emit('chatMessage', { id: 'SYSTEM', nick: 'INFO', text: 'Tylko inżynier potrafi to skonstruować.' });
+            return;
+        }
         
         const recipe = RECIPES.find(r => r.id === recipeId);
         if (!recipe) return;

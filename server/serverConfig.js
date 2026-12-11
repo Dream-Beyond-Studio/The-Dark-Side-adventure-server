@@ -18,6 +18,7 @@ const RECIPES = [
     { id: 10, count: 4, req: [{id: 3, count: 1}] },
     { id: 11, count: 1, req: [{id: 5, count: 2}] },
     { id: 16, count: 1, req: [{id: 10, count: 3}, {id: 4, count: 2}] },
+    { id: 17, count: 1, req: [{id: 13, count: 3}, {id: 7, count: 2}] },
     { id: 999, count: 1, req: [{id: 9, count: 2}, {id: 3, count: 2}] }
 ];
 

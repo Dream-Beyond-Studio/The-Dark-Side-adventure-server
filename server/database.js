@@ -63,7 +63,7 @@ function saveWorldChanges(dimensions, callback) {
 
 function loadWorldChanges(callback) {
     db.all("SELECT dimension, changes FROM world_data", [], (err, rows) => {
-        let data = { earth: {}, moon: {} };
+        let data = { earth: {}, moon: {}, mars: {} };
         if (rows) {
             rows.forEach(row => {
                 if (row.changes) data[row.dimension] = JSON.parse(row.changes);
