@@ -66,6 +66,8 @@ function loadWorldChanges(callback) {
         let data = { earth: {}, moon: {}, mars: {} };
         if (rows) {
             rows.forEach(row => {
+                // Wiersz 'meta' to nie wymiar — to metadane eventów (patrz saveMeta/loadMeta).
+                if (row.dimension === 'meta') return;
                 if (row.changes) data[row.dimension] = JSON.parse(row.changes);
             });
         }
@@ -73,4 +75,29 @@ function loadWorldChanges(callback) {
     });
 }
 
-module.exports = { log, savePlayer, loadPlayer, saveAllPlayers, saveWorldChanges, loadWorldChanges };
+// --- Metadane świata (jednorazowe eventy) ---
+// Przechowywane w tej samej tabeli world_data, w wierszu dimension='meta',
+// kolumna changes = JSON {ufoEventTriggered, ufoDoorUnlocked, moonUfoBuilt, marsBaseBuilt}.
+// Dzięki temu event UFO jest jednorazowy na świat i przetrwa restart serwera.
+function saveMeta(state, callback) {
+    const metaStr = JSON.stringify(state || {});
+    db.run("INSERT OR REPLACE INTO world_data (dimension, changes) VALUES ('meta', ?)", [metaStr], callback);
+}
+
+function loadMeta(callback) {
+    const empty = { ufoEventTriggered: false, ufoDoorUnlocked: false, moonUfoBuilt: false, marsBaseBuilt: false };
+    db.get("SELECT changes FROM world_data WHERE dimension = 'meta'", [], (err, row) => {
+        if (err || !row || !row.changes) { callback(empty); return; }
+        try {
+            const parsed = JSON.parse(row.changes);
+            callback({
+                ufoEventTriggered: !!parsed.ufoEventTriggered,
+                ufoDoorUnlocked: !!parsed.ufoDoorUnlocked,
+                moonUfoBuilt: !!parsed.moonUfoBuilt,
+                marsBaseBuilt: !!parsed.marsBaseBuilt
+            });
+        } catch (e) { callback(empty); }
+    });
+}
+
+module.exports = { log, savePlayer, loadPlayer, saveAllPlayers, saveWorldChanges, loadWorldChanges, saveMeta, loadMeta };

@@ -6,7 +6,7 @@ const path = require('path');
 const readline = require('readline');
 
 const { TILE_SIZE, CHUNK_SIZE, MAP_HEIGHT, DAY_DURATION, MOBS_CONFIG, RECIPES } = require('./server/serverConfig');
-const { log, savePlayer, loadPlayer, saveAllPlayers, saveWorldChanges, loadWorldChanges } = require('./server/database');
+const { log, savePlayer, loadPlayer, saveAllPlayers, saveWorldChanges, loadWorldChanges, saveMeta, loadMeta } = require('./server/database');
 const { generateChunkData, getTerrainHeight } = require('./server/worldGenerator');
 const { applyPhysics, getTile } = require('./server/physics');
 
@@ -61,6 +61,7 @@ function killEventAlien(m) {
         eventAliensAlive--;
         if (eventAliensAlive <= 0 && !ufoDoorUnlocked) {
             ufoDoorUnlocked = true;
+            saveEventMeta();
             io.emit('chatMessage', { id: 'SYSTEM', nick: 'STORY', text: 'Zabezpieczenia padły. Kliknij na drzwi (PPM), aby wejść.' });
             slog('EVENT', 'Drzwi UFO odblokowane (wszyscy obcy z eventu pokonani).');
         }
@@ -127,6 +128,14 @@ function completeQuest(p, socketId) {
     p.questIndex++;
     p.questProgress = 0;
     p.sawBloodMoon = false;
+    // Jeśli nowy quest to q2, a event UFO jest już w pełni zakończony
+    // (odbył się i drzwi odblokowane w poprzedniej sesji), q2 byłby
+    // nie do ukończenia — pomiń go od razu. Gdy event trwa (obcy żyją),
+    // gracz normalnie ich pokonuje.
+    if (p.questIndex === 1 && isUfoEventTriggered && ufoDoorUnlocked) {
+        completeQuest(p, socketId);
+        return;
+    }
     sendQuestUpdate(socketId, p);
 }
 // Postęp q1 (diamenty w ekwipunku). Wywoływane po wykopaniu bloku.
@@ -172,12 +181,34 @@ let moonUfoBuilt = false;
 let marsBaseBuilt = false;
 let prevBloodMoon = false;
 
+// Jednorazowe eventy są zapisywane w bazie (wiersz 'meta' w world_data),
+// więc przetrwają restart serwera. Wczytanie przy starcie (async, jak loadWorldChanges).
+loadMeta((meta) => {
+    isUfoEventTriggered = meta.ufoEventTriggered;
+    ufoDoorUnlocked = meta.ufoDoorUnlocked;
+    moonUfoBuilt = meta.moonUfoBuilt;
+    marsBaseBuilt = meta.marsBaseBuilt;
+    if (isUfoEventTriggered) slog('SYSTEM', 'Wczytano metę świata: event UFO już się odbył (jednorazowy).');
+});
+
+// Zapis aktualnych flag jednorazowych eventów do bazy.
+function saveEventMeta(callback) {
+    saveMeta({
+        ufoEventTriggered: isUfoEventTriggered,
+        ufoDoorUnlocked: ufoDoorUnlocked,
+        moonUfoBuilt: moonUfoBuilt,
+        marsBaseBuilt: marsBaseBuilt
+    }, callback);
+}
+
 function shutdownServer() {
     io.emit('chatMessage', { id: 'SERVER', nick: '[SERWER]', text: 'Zamykanie serwera...' });
     saveAllPlayers(players, () => {
         saveWorldChanges(dimensions, () => {
-            slog('SYSTEM', 'STOP');
-            process.exit(0);
+            saveEventMeta(() => {
+                slog('SYSTEM', 'STOP');
+                process.exit(0);
+            });
         });
     });
 }
@@ -303,6 +334,7 @@ function triggerUfoEvent() {
     if (playerIds.length === 0) return;
     
     isUfoEventTriggered = true;
+    saveEventMeta();
     const p = players[playerIds[Math.floor(Math.random() * playerIds.length)]];
     slog('EVENT', `Event UFO: kraksa w pobliżu gracza ${p.nick}.`);
     const spawnDirection = Math.random() < 0.5 ? -1 : 1;
@@ -407,6 +439,7 @@ setInterval(() => {
     if (gameTime % 600 === 0) {
         saveAllPlayers(players);
         saveWorldChanges(dimensions);
+        saveEventMeta();
         slog('SYSTEM', `Autozapis: ${Object.keys(players).length} graczy online.`);
     }
 
@@ -698,9 +731,11 @@ setInterval(() => {
                     gridY = getSurfaceGridY(spawnGridX, destDim);
                     if (destDim === 'moon' && !moonUfoBuilt) {
                         moonUfoBuilt = true;
+                        saveEventMeta();
                         spawnUfoStructure(spawnGridX, gridY, 'moon');
                     } else if (destDim === 'mars' && !marsBaseBuilt) {
                         marsBaseBuilt = true;
+                        saveEventMeta();
                         spawnMarsBase(spawnGridX, gridY, 'mars');
                     }
                     p.x = spawnGridX * TILE_SIZE;
@@ -835,6 +870,7 @@ function handleCommand(socket, msg) {
         case 'tp':
         case 'spawnufo':
         case 'ufo':
+        case 'resetufo':
             // K3: te komendy tylko dla adminow (ADMIN_NICKS).
             if (!isAdmin(socket)) {
                 socket.emit('chatMessage', { id: 'SYSTEM', nick: 'INFO', text: 'Brak uprawnień do tej komendy.' });
@@ -862,7 +898,17 @@ function handleCommand(socket, msg) {
                 }
             } else if (cmd === 'ufo') {
                 ufoDoorUnlocked = true;
+                saveEventMeta();
                 io.emit('chatMessage', { id: 'SYSTEM', nick: 'INFO', text: 'Zamek statku UFO został zresetowany mechanicznie.' });
+            } else if (cmd === 'resetufo') {
+                // Reset jednorazowego eventu UFO — po restarcie serwera UFO
+                // spadnie znowu pierwszej nocy (do testowania eventu od nowa).
+                isUfoEventTriggered = false;
+                ufoDoorUnlocked = false;
+                moonUfoBuilt = false;
+                marsBaseBuilt = false;
+                saveEventMeta();
+                io.emit('chatMessage', { id: 'SYSTEM', nick: 'INFO', text: 'Event UFO zresetowany.' });
             }
             break;
     }
