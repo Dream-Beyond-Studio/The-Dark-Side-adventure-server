@@ -258,6 +258,41 @@ function nearbyChunks(dim, centerChunkX, radius = JOIN_CHUNK_RADIUS) {
     return out;
 }
 
+// D7 (reszta): okresowe odładowywanie odległych chunków, żeby serwer nie
+// rósł w RAM wraz z eksploracją. Chunk to czyste, deterministycznie
+// generowane dane (worldGenerator.js nie używa Math.random — wszystko
+// liczy się z pseudoRandom/sinusów od współrzędnych), a modyfikacje graczy
+// żyją osobno w worldChanges, więc odładowany chunk odtworzy się identyczny,
+// gdy gracz wróci w te okolice (mechanizm chunkQueue/newChunk przy ruchu
+// gracza wygeneruje go i dośle jeszcze raz). Chunki to kolumny o pełnej
+// wysokości mapy, więc promień liczy się po osi X (Chebyshev w 1D).
+const CHUNK_UNLOAD_RADIUS = 8;
+const CHUNK_UNLOAD_INTERVAL = 1800; // ticki 60/s → co ~30 s
+let chunkUnloadCounter = 0;
+function unloadFarChunks() {
+    let unloaded = 0;
+    for (let dim in dimensions) {
+        const d = dimensions[dim];
+        const playerChunkXs = [];
+        for (let id in players) {
+            if (players[id].dimension === dim) {
+                playerChunkXs.push(Math.floor(players[id].x / (CHUNK_SIZE * TILE_SIZE)));
+            }
+        }
+        // Wymiar bez graczy: odładowywane jest wszystko — świat odtworzy się
+        // z generatora + worldChanges przy następnym wejściu gracza.
+        for (const key in d.chunks) {
+            const cx = Number(key);
+            let keep = false;
+            for (const pcx of playerChunkXs) {
+                if (Math.abs(cx - pcx) <= CHUNK_UNLOAD_RADIUS) { keep = true; break; }
+            }
+            if (!keep) { delete d.chunks[key]; unloaded++; }
+        }
+    }
+    if (unloaded > 0) slog('SYSTEM', `Odładowano ${unloaded} odległych chunków.`);
+}
+
 loadWorldChanges((data) => {
     if (data.earth) dimensions.earth.worldChanges = data.earth;
     if (data.moon) dimensions.moon.worldChanges = data.moon;
@@ -508,6 +543,13 @@ setInterval(() => {
             }
             dimensions[dim].chunkQueue.delete(chunkToGen);
         }
+    }
+
+    // D7 (reszta): co ~30 s odładuj chunki daleko od wszystkich graczy.
+    chunkUnloadCounter++;
+    if (chunkUnloadCounter >= CHUNK_UNLOAD_INTERVAL) {
+        chunkUnloadCounter = 0;
+        unloadFarChunks();
     }
 
     gameTime++;
